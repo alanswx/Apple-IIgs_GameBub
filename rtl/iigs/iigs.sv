@@ -57,6 +57,7 @@ module iigs
   output VBlank,
   output HS,
   output VS,
+  output SHRG,       // NEWVIDEO[7]: Super Hi-Res on (for the MiSTer video_geom stage)
 
   output [15:0] AUDIO_L,
   output [15:0] AUDIO_R,
@@ -254,7 +255,20 @@ module iigs
    output        capslock,            // Caps Lock state (1 = Caps Lock on)
 
    // ZipGS C/D cache-disable ($C059 bit 7): 1 = bypass the SDRAM read cache
-   output        cache_disable
+   output        cache_disable,
+
+   // Uthernet II (W5100) Ethernet card. uth_slot 0 = no card, else its slot.
+   // The chip memory lives in a DDR3 window shared with Main (uthernet2.sv).
+   input  [2:0]  uth_slot,
+   input         uth_ddr_busy,
+   output [7:0]  uth_ddr_burstcnt,
+   output [28:0] uth_ddr_addr,
+   input  [63:0] uth_ddr_dout,
+   input         uth_ddr_dout_ready,
+   output        uth_ddr_rd,
+   output [63:0] uth_ddr_din,
+   output [7:0]  uth_ddr_be,
+   output        uth_ddr_we
 
 );
 
@@ -288,6 +302,7 @@ module iigs
    logic       EIGHTYCOL/*verilator public_flat*/;
    logic       AN3/*verilator public_flat*/;
    logic [7:0] NEWVIDEO/*verilator public_flat*/;
+  assign SHRG = NEWVIDEO[7];
    logic IO/*verilator public_flat*/;
    logic slow/*verilator public_flat*/;
    logic slowMem/*verilator public_flat*/;
@@ -305,6 +320,13 @@ module iigs
    
   logic [7:0]         bank_bef;
   logic [15:0]        addr_bef;
+  // Banks in which $C000-$C00F writes change the IIe soft switches. IO already
+  // limits the banks that reach I/O, and every one of them qualifies, E1
+  // included: Crystal Quest turns on RAMRD/RAMWRT with STA $E1C003/$E1C005
+  // before drawing its playfield through a direct page in bank 00 (redirected
+  // to bank 01 and shadowed to E1). Excluding E1 left the playfield in bank 00,
+  // so only the status bar showed. KEGS also accepts these writes in E1.
+  wire                iie_switch_bank = 1'b1;
 
   logic [23:0]        cpu_addr;
   logic [7:0]         cpu_dout;
@@ -389,6 +411,11 @@ module iigs
   logic               INTCXROM;
   logic               ALTZP;
   logic               SLOTC3ROM;
+  // INTC8ROM: internal ROM owns $C800-$CFFF. Set by a valid CPU access to
+  // $C3xx while SLOTC3ROM=0, cleared by any access to $CFFF or by reset.
+  // Measured on physical ROM 01/03: $C1xx/$C7xx accesses do not set it,
+  // a later $C1xx access does not clear it, and C02D bit 3 has no effect.
+  logic               INTC8ROM;
   //logic               EIGHTYCOL;
   //logic               ALTCHARSET;
   //logic PAGE2;
@@ -498,6 +525,8 @@ module iigs
     .bank_latch(NEWVIDEO[0]),
     .shadow_all(CYAREG[4]),
     .SLTROMSEL(SLTROMSEL),
+    .INTCXROM(INTCXROM),
+    .INTC8ROM(INTC8ROM),
 
     .dbg_wdata(dout),
     .dbg_cpu_addr(cpu_addr),
@@ -764,11 +793,11 @@ module iigs
           12'h05c, 12'h05d, 12'h05e, 12'h05f:
             if (zip_unlocked) io_dout = zip_rdata;
 
-          12'h029: io_dout = NEWVIDEO;
+          12'h029: io_dout = NEWVIDEO & 8'hE1;   // bits 1-4 read 0 (physical ROM 01/03)
           12'h02a: io_dout = 'h0; // from gsplus
           12'h02b: io_dout = C02BVAL; // from gsplus
           12'h02c: io_dout = 'h0; // from gsplus
-          12'h02d: io_dout = SLTROMSEL;
+          12'h02d: io_dout = SLTROMSEL;          // stored masked with $F6 (bits 0,3 read 0)
           12'h02e: io_dout = V_M2[8:1];
           12'h02f: io_dout = {V_M2[0], H_CHAR};  // VA (V[0]) + Mega II horiz counter, per TN.IIGS.039
           12'h031: io_dout = DISK35;
@@ -927,43 +956,45 @@ module iigs
         // write
         begin
           case (addr[11:0])
-            // Apple II compatibility soft switches ($C000-$C00F)
-            // These should ONLY respond to bank $00 and $E0 accesses, NOT bank $01/$E1
-            // This prevents MVN/MVP block moves through bank $01 I/O space from corrupting state
+            // Apple II compatibility soft switches ($C000-$C00F).
+            // Physical ROM 01/03 MMUPROBE captures: a write to $C005 through bank 01
+            // (either CYAREG[4]) or through banks 02-7F with CYAREG[4]=1 sets RAMWRT,
+            // so these respond in every bank where IO is decoded, E1 included
+            // (Crystal Quest; see iie_switch_bank).
 `ifdef DEBUG_IO
-            12'h000: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**STORE80 %x",0); STORE80<= 1'b0 ; end end
-            12'h001: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**STORE80 %x",1); STORE80<= 1'b1 ; end end
-            12'h002: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**RAMRD %x",0); RAMRD<= 1'b0 ; end end
-            12'h003: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**RAMRD %x",1); RAMRD<= 1'b1 ; end end
-            12'h004: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**RAMWRT %x",0); RAMWRT<= 1'b0 ; end end
-            12'h005: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**RAMWRT %x",1); RAMWRT<= 1'b1 ; end end
-            12'h006: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**INTCXROM %x",0);INTCXROM<= 1'b0; end end
-            12'h007: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**INTCXROM %x",1);INTCXROM <= 1'b1; end end
-            12'h008: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**ALTZP %x",0); ALTZP<= 1'b0; end end
-            12'h009: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**ALTZP %x",1); ALTZP<= 1'b1; end end
-            12'h00A: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**SLOTC3ROM %x",0);SLOTC3ROM<= 1'b0; end end
-            12'h00B: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**SLOTC3ROM %x",1);SLOTC3ROM<= 1'b1; end end
-            12'h00C: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**EIGHTYCOL %x",0); EIGHTYCOL<= 1'b0; end end
-            12'h00D: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**EIGHTYCOL %x",1); EIGHTYCOL<= 1'b1; end end
-            12'h00E: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**ALTCHARSET %x",0); ALTCHARSET<= 1'b0; end end
-            12'h00F: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin $display("**ALTCHARSET %x",1); ALTCHARSET<= 1'b1; end end
+            12'h000: begin if (iie_switch_bank) begin $display("**STORE80 %x",0); STORE80<= 1'b0 ; end end
+            12'h001: begin if (iie_switch_bank) begin $display("**STORE80 %x",1); STORE80<= 1'b1 ; end end
+            12'h002: begin if (iie_switch_bank) begin $display("**RAMRD %x",0); RAMRD<= 1'b0 ; end end
+            12'h003: begin if (iie_switch_bank) begin $display("**RAMRD %x",1); RAMRD<= 1'b1 ; end end
+            12'h004: begin if (iie_switch_bank) begin $display("**RAMWRT %x",0); RAMWRT<= 1'b0 ; end end
+            12'h005: begin if (iie_switch_bank) begin $display("**RAMWRT %x",1); RAMWRT<= 1'b1 ; end end
+            12'h006: begin if (iie_switch_bank) begin $display("**INTCXROM %x",0);INTCXROM<= 1'b0; end end
+            12'h007: begin if (iie_switch_bank) begin $display("**INTCXROM %x",1);INTCXROM <= 1'b1; end end
+            12'h008: begin if (iie_switch_bank) begin $display("**ALTZP %x",0); ALTZP<= 1'b0; end end
+            12'h009: begin if (iie_switch_bank) begin $display("**ALTZP %x",1); ALTZP<= 1'b1; end end
+            12'h00A: begin if (iie_switch_bank) begin $display("**SLOTC3ROM %x",0);SLOTC3ROM<= 1'b0; end end
+            12'h00B: begin if (iie_switch_bank) begin $display("**SLOTC3ROM %x",1);SLOTC3ROM<= 1'b1; end end
+            12'h00C: begin if (iie_switch_bank) begin $display("**EIGHTYCOL %x",0); EIGHTYCOL<= 1'b0; end end
+            12'h00D: begin if (iie_switch_bank) begin $display("**EIGHTYCOL %x",1); EIGHTYCOL<= 1'b1; end end
+            12'h00E: begin if (iie_switch_bank) begin $display("**ALTCHARSET %x",0); ALTCHARSET<= 1'b0; end end
+            12'h00F: begin if (iie_switch_bank) begin $display("**ALTCHARSET %x",1); ALTCHARSET<= 1'b1; end end
 `else
-            12'h000: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin STORE80<= 1'b0 ; end end
-            12'h001: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin STORE80<= 1'b1 ; end end
-            12'h002: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin RAMRD<= 1'b0 ; end end
-            12'h003: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin RAMRD<= 1'b1 ; end end
-            12'h004: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin RAMWRT<= 1'b0 ; end end
-            12'h005: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin RAMWRT<= 1'b1 ; end end
-            12'h006: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin INTCXROM<= 1'b0; end end
-            12'h007: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin INTCXROM <= 1'b1; end end
-            12'h008: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin ALTZP<= 1'b0; end end
-            12'h009: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin ALTZP<= 1'b1; end end
-            12'h00A: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin SLOTC3ROM<= 1'b0; end end
-            12'h00B: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin SLOTC3ROM<= 1'b1; end end
-            12'h00C: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin EIGHTYCOL<= 1'b0; end end
-            12'h00D: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin EIGHTYCOL<= 1'b1; end end
-            12'h00E: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin ALTCHARSET<= 1'b0; end end
-            12'h00F: begin if (bank_bef == 8'h00 || bank_bef == 8'he0) begin ALTCHARSET<= 1'b1; end end
+            12'h000: begin if (iie_switch_bank) begin STORE80<= 1'b0 ; end end
+            12'h001: begin if (iie_switch_bank) begin STORE80<= 1'b1 ; end end
+            12'h002: begin if (iie_switch_bank) begin RAMRD<= 1'b0 ; end end
+            12'h003: begin if (iie_switch_bank) begin RAMRD<= 1'b1 ; end end
+            12'h004: begin if (iie_switch_bank) begin RAMWRT<= 1'b0 ; end end
+            12'h005: begin if (iie_switch_bank) begin RAMWRT<= 1'b1 ; end end
+            12'h006: begin if (iie_switch_bank) begin INTCXROM<= 1'b0; end end
+            12'h007: begin if (iie_switch_bank) begin INTCXROM <= 1'b1; end end
+            12'h008: begin if (iie_switch_bank) begin ALTZP<= 1'b0; end end
+            12'h009: begin if (iie_switch_bank) begin ALTZP<= 1'b1; end end
+            12'h00A: begin if (iie_switch_bank) begin SLOTC3ROM<= 1'b0; end end
+            12'h00B: begin if (iie_switch_bank) begin SLOTC3ROM<= 1'b1; end end
+            12'h00C: begin if (iie_switch_bank) begin EIGHTYCOL<= 1'b0; end end
+            12'h00D: begin if (iie_switch_bank) begin EIGHTYCOL<= 1'b1; end end
+            12'h00E: begin if (iie_switch_bank) begin ALTCHARSET<= 1'b0; end end
+            12'h00F: begin if (iie_switch_bank) begin ALTCHARSET<= 1'b1; end end
 `endif
             12'h010, 12'h026, 12'h027, 12'h070: begin
               // Note: $C010 (key strobe clear) now handled directly by ADB module
@@ -1006,9 +1037,9 @@ module iigs
 `endif
             12'h02b: C02BVAL <= dout; // from gsplus
 `ifdef DEBUG_IO
-            12'h02d: begin SLTROMSEL <= dout; $display("**SLTROMSEL <= %02x (slot7_external=%0d)", dout, dout[7]); end
+            12'h02d: begin SLTROMSEL <= dout & 8'hF6; $display("**SLTROMSEL <= %02x (slot7_external=%0d)", dout, dout[7]); end
 `else
-            12'h02d: begin SLTROMSEL <= dout; end
+            12'h02d: begin SLTROMSEL <= dout & 8'hF6; end  // bits 0,3 not implemented: physical capture reads v & F6, and C02D.3 does not change slot 3
 `endif
             12'h030: begin if (phi2) speaker_state <= ~speaker_state; end
             12'h031: begin
@@ -1866,20 +1897,33 @@ vgc vgc(
 
 
 
-// Floating bus: reads from non-existent RAM banks return the bank number
-wire [7:0] floating_bus = (bank_bef >= RAMSIZE && bank_bef < 8'hE0) ? bank_bef : 8'h80;
+// $C800-$CFFF with no owner (INTCXROM=0, INTC8ROM=0): no card drives the
+// bus, so the read returns the Mega II floating-bus byte (physical captures
+// show varying video/bus data here).
+wire c8_slot_bank = ((bank_bef == 8'h00 || bank_bef == 8'h01) && !shadow[6]) ||
+                    bank_bef == 8'he0 || bank_bef == 8'he1;
+wire c800_float = ~we && c8_slot_bank && addr_bef >= 16'hc800 && addr_bef <= 16'hcfff && ~rom_ce;
+wire [7:0] mega2_float = !m2_bus_driven ? cpu_last_bus :
+                         (NEWVIDEO[7] && shr_pix_win) ? shr_bus_byte : video_data;
+
+// Floating bus: reads from non-existent RAM banks return the bank number.
+// On ROM 01, banks FC/FD are unpopulated and read the same way (physical capture).
+wire [7:0] floating_bus = ((bank_bef >= RAMSIZE && bank_bef < 8'hE0) ||
+                           (rom_select && (bank_bef == 8'hFC || bank_bef == 8'hFD))) ? bank_bef : 8'h80;
 
 wire [7:0] din =
   (io_select[7] == 1'b1 | device_select[7] == 1'b1 | (hdd_dma & hdd_dma_we)) ? HDD_DO :
   (fastram_ce | rom_ce) ?  top_din :
   slowram_ce ? slowram_dout :
   slot_ce ? slot_dout :
+  c800_float ? mega2_float :
   floating_bus;
 
   wire [7:0] HDD_DO;
 
   // CPU data input mux: prioritize ADB reads (combinational), then IWM, then general I/O
-  wire [7:0] cpu_din = IO ? ((adb_read ? adb_dout : (iwm_strobe ? iwm_dout : io_dout)))
+  wire [7:0] cpu_din = uth_sel ? uth_dout :
+                       IO ? ((adb_read ? adb_dout : (iwm_strobe ? iwm_dout : io_dout)))
                           : (twgs_sel ? twgs_dout : din);   // TWGS bank $BC overlay (off -> din)
 
   // Mega II bus-drive window (see io_read): video data is driven during the
@@ -1898,6 +1942,17 @@ wire [7:0] din =
   // Last byte the CPU transferred on its data bus (operand fetches included):
   // the value a floating-bus read sees when the Mega II is not driving.
   always @(posedge CLK_14M) if (phi2) cpu_last_bus <= we ? dout : cpu_din;
+
+  always @(posedge CLK_14M) begin
+    if (reset)
+      INTC8ROM <= 1'b0;
+    else if (phi2 && valid && ~hdd_dma && c8_slot_bank) begin
+      if (addr_bef == 16'hcfff)
+        INTC8ROM <= 1'b0;
+      else if (addr_bef[15:8] == 8'hc3 && ~SLOTC3ROM)
+        INTC8ROM <= 1'b1;
+    end
+  end
 
 `ifdef DEBUG_VERBOSE
   // Debug: log every C026 read showing what cpu_din resolves to
@@ -2047,7 +2102,7 @@ wire ready_out;
               .CLK(CLK_14M),
               .RST_N(~reset),
               .CE(phi2),
-              .RDY_IN(~hdd_dma & ~mem_stall),
+              .RDY_IN(~hdd_dma & ~mem_stall & ~uth_stall),
               .NMI_N(twgs_nmi_n),
               .IRQ_N(cpu_irq_n),
               .ABORT_N(1'b1),
@@ -2436,6 +2491,39 @@ wire ready_out;
   );
   // Internal wires not used with flux-based IWM
 
+    // Uthernet II in slot uth_slot: $C0n4-$C0n7 (n = 8 + slot). Slots 3 and 4
+    // answer even when the Control Panel has them on the internal firmware
+    // (the internal 80-column and mouse firmware use no slot I/O), as the
+    // Uthernet II manual describes; other slots need "Your Card".
+    wire uth_sel = (uth_slot != 3'd0) & valid & ~hdd_dma & ~inhibit_cxxx &
+                   (bank == 8'h00 || bank == 8'h01 || bank == 8'he0 || bank == 8'he1) &
+                   (addr[15:4] == {8'hC0, 1'b1, uth_slot}) & (addr[3:2] == 2'b01) &
+                   (SLTROMSEL[uth_slot] | uth_slot == 3'd3 | uth_slot == 3'd4);
+    wire [7:0] uth_dout;
+    wire       uth_stall;
+
+    uthernet2 uthernet2 (
+        .clk(CLK_14M),
+        .reset(reset),
+        .enable(uth_slot != 3'd0),
+        .sel(uth_sel),
+        .reg_a(addr[1:0]),
+        .we(we),
+        .din(dout),
+        .dout(uth_dout),
+        .cycle_end(phi2 & ~hdd_dma & ~mem_stall & ~uth_stall),
+        .stall(uth_stall),
+        .DDRAM_BUSY(uth_ddr_busy),
+        .DDRAM_BURSTCNT(uth_ddr_burstcnt),
+        .DDRAM_ADDR(uth_ddr_addr),
+        .DDRAM_DOUT(uth_ddr_dout),
+        .DDRAM_DOUT_READY(uth_ddr_dout_ready),
+        .DDRAM_RD(uth_ddr_rd),
+        .DDRAM_DIN(uth_ddr_din),
+        .DDRAM_BE(uth_ddr_be),
+        .DDRAM_WE(uth_ddr_we)
+    );
+
     // Legacy slot-7 HDD (supports 4 units)
     hdd hdd(
         .CLK_14M(CLK_14M),
@@ -2722,25 +2810,22 @@ always @(posedge CLK_14M) begin
     twgs_boot_armed <= 1'b0;
 end
 
-// Phase 2 (WIP): CDA auto-install. STATUS: the NMI fires at the right moment
-// (2.5 s after the genuine handoff -- the countdown pauses while execution is
-// in bank $BC, so the firmware's own early $00FFFC read can't mistime it),
-// the tight vector overlay serves LFB24, and the LFA2F trampoline executes
-// fully (stack shuffle, hw-ack reads, RTI) -- but the RTI resumes the
-// INTERRUPTED code instead of detouring to LFA5D/_InstallCDA: the firmware's
-// stack-relative rewrite offsets assume the real 65C816's native interrupt
-// frame after PHB/PHA/PHA, and on this core the detour address lands off the
-// frame. Benign as-is (machine resumes correctly; no CDA in the menu).
-// NEXT: byte-compare our native-NMI stack frame + stack-relative addressing
-// against real-chip semantics through the LFA2F sequence (twgs.3.s:1954).
-// The firmware's chain-to-IIgs-ROM sequence
+// Phase 2: CDA auto-install. The firmware's chain-to-IIgs-ROM sequence
 // (LFB07) data-reads the real reset vector at $00FFFC from bank-$BC code --
-// a unique bus signature marking "boot handoff now". Arm a ~2.5 s deferral
-// there (Desk Manager is up well within that, ROM or GS/OS path alike),
-// then pulse NMI once. The card ROM's native NMI vector (overlaid tightly
-// by nmi_armed above) trampolines through LFA2F/LFA5D, which _InstallCDA's
-// the "TransWarp GS" desk accessory and resumes the interrupted code.
-// One-shot per reset, exactly like the real card's boot-time install.
+// a unique bus signature marking "boot handoff now". From there:
+//   1. wait ~2.5 s (counting only outside bank $BC), so the IIgs ROM has
+//      boot-initialised the toolbox (the first dispatch at boot is
+//      TLBootInit, before the Desk Manager is ready);
+//   2. wait for the next toolbox dispatch and pulse NMI on its PLY, so the
+//      NMI is taken right before the dispatcher's RTL (see twgs_disp_ply);
+//   3. the card ROM's native NMI vector (overlaid tightly by nmi_armed)
+//      runs LFA2F, which plants BC:FA5D-1 under the RTL; LFA5D then
+//      _InstallCDA's the "TransWarp GS" desk accessory and enters the tool.
+// One-shot per reset, like the real card's boot-time install. The earlier
+// version pulsed NMI straight from the timer; that interrupted arbitrary
+// code (a ROM wait loop that returns with RTS), so the planted RTL address
+// was popped by an RTS and ROM 01 crashed to the monitor. Our CPU's NMI
+// frame and RTI were correct all along.
 localparam TWGS_NMI_DELAY = 26'd35_795_453;   // 2.5 s at 14.318 MHz
 localparam TWGS_NMI_RETRY = 26'd34_363_636;   // retry 0.1 s after a miss
 reg  [1:0]  twgs_nmi_state;   // 0 idle, 1 timing, 2 vector window, 3 done
@@ -2748,6 +2833,22 @@ reg  [25:0] twgs_nmi_cnt;
 reg  [6:0]  twgs_nmi_pulse;   // NMI_N low while nonzero
 reg  [3:0]  twgs_nmi_tries;
 reg  [15:0] twgs_nmi_win;     // vector-window timeout
+reg         twgs_nmi_wait;    // delay expired: waiting for the dispatcher PLY fetch
+// The firmware's LFA2F trampoline does not redirect the RTI. It moves the
+// native interrupt frame down 3 bytes and leaves an RTL address (BC:FA5D-1)
+// on top of the INTERRUPTED code's stack. The detour therefore happens only
+// if the interrupted code's next stack pop is an RTL at its entry stack
+// level. LFA5D then saves A/X/Y/B/P, calls _InstallCDA, restores them and
+// RTLs to the address that was on top of the stack.
+// The toolbox dispatcher ends with  PLX / PLD / PLA / PLY / RTL ("go to
+// function"), so an NMI taken between that PLY and RTL lands in LFA5D,
+// installs the CDA, and then enters the tool with its registers and stack
+// parameters intact. A 16-bit PLY takes 5 cycles, and the core takes an NMI
+// two cycles after the edge, so firing on the PLY opcode fetch hits that
+// boundary. Same bytes in both ROMs: PLY at FE:0124 (ROM 3), FE:011A (ROM 01).
+wire [15:0] twgs_disp_ply = rom_select ? 16'h011A : 16'h0124;
+wire        twgs_disp_hit = cpu_vpa && cpu_vda && phi2 &&
+                            bank_bef == 8'hFE && addr_bef == twgs_disp_ply;
 // Fetch-bank tracker: the chain signature must be a $00FFFC DATA read issued
 // by code EXECUTING in bank $BC (the firmware's LFB07 handoff) -- the CPU's
 // own vector pulls and the IIgs ROM's reads of the reset vector must not arm.
@@ -2778,6 +2879,7 @@ always @(posedge CLK_14M) begin
     twgs_nmi_pulse <= 7'd0;
     twgs_nmi_tries <= 4'd0;
     twgs_nmi_win   <= 16'd0;
+    twgs_nmi_wait  <= 1'b0;
   end else begin
     if (twgs_nmi_pulse != 7'd0) twgs_nmi_pulse <= twgs_nmi_pulse - 7'd1;
     case (twgs_nmi_state)
@@ -2785,29 +2887,26 @@ always @(posedge CLK_14M) begin
               twgs_nmi_state <= 2'd1;
               twgs_nmi_cnt   <= 26'd0;
               twgs_nmi_tries <= 4'd0;
+              twgs_nmi_wait  <= 1'b0;
             end
       2'd1: begin
-`ifndef TWGS_CDA_INSTALL
-              // DISABLED pending the stack-frame fix:
-              // first hardware exposure showed the trampoline's mis-landing RTI is
-              // NOT benign outside the ROM3 sim case -- ROM1 boots crashed to the
-              // monitor (double BRK, X=$00BC). Hold in state 1 without counting;
-              // define TWGS_CDA_INSTALL to resume the phase-2 work.
-              twgs_nmi_cnt <= 26'd0;
-`else
               // Count only while execution is OUTSIDE bank $BC: the firmware
               // has an early $00FFFC sanity read too, but it keeps executing
               // in $BC afterwards -- the countdown holds until the real
               // handoff (after which the firmware never runs again), so the
               // NMI lands 2.5 s into the IIgs ROM's own boot.
-              if (twgs_last_pbr != 8'hBC)
-                twgs_nmi_cnt <= twgs_nmi_cnt + 26'd1;
-              if (twgs_nmi_cnt == TWGS_NMI_DELAY) begin
+              if (!twgs_nmi_wait) begin
+                if (twgs_last_pbr != 8'hBC)
+                  twgs_nmi_cnt <= twgs_nmi_cnt + 26'd1;
+                if (twgs_nmi_cnt == TWGS_NMI_DELAY)
+                  twgs_nmi_wait <= 1'b1;
+              end else if (twgs_disp_hit) begin
+                // Fire on the dispatcher's PLY so the NMI is taken right
+                // before its RTL (see twgs_disp_ply above).
                 twgs_nmi_state <= 2'd2;
                 twgs_nmi_pulse <= 7'd127;   // ~9 us low: clean edge
                 twgs_nmi_win   <= 16'd0;
               end
-`endif
             end
       2'd2: begin
               // Vector window: wait for the trampoline's JMPL to land in bank
@@ -3027,7 +3126,7 @@ clock_divider clk_div_inst (
     .is_rom_access(rom_ce),
     .reset(reset),
     .stretch(1'b0),  // legacy unused stretch input (superseded by ph0_*_vid below)
-    .disk_motor_hold(iwm_enbl && !DISK35[6]),  // 5.25" /ENBL (with mode-bit-2 holdover) keeps 1 MHz through spin-down
+    .disk_motor_hold(iwm_enbl),  // IWM /ENBL (with mode-bit-2 holdover) keeps 1 MHz through spin-down, 3.5" too
     .ph0_phase_vid(PH0_PHASE_VID),  // VGC/Mega II PH0 phase (Stage 1: wired, not yet consumed)
     .ph0_stb_vid(PH0_STB_VID),      // VGC/Mega II PH0 boundary strobe
     .line_stb_vid(LINE_STB_VID),    // VGC/Mega II line-boundary strobe (PH0 grid anchor)

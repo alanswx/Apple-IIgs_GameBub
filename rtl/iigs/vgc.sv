@@ -52,6 +52,15 @@ input DHRG_MONO,
 output [7:0] shr_bus_byte
 );
 
+// [gamebub] nets used before their definitions below: Vivado would
+// otherwise make undriven implicit nets of them (import_iigs.py)
+wire lores_mode;
+wire hires_mode;
+wire [9:0] window_y_w;
+wire GR;
+wire dhires_mode;
+wire [22:0] video_addr_ii;
+
 // Counter values for the border boundaries
 
 // NB: Top border range is non-monotonic due to the legacy counter reset.
@@ -180,7 +189,9 @@ reg [3:0] shrg_b_pix;
 
 // First pixel combinational computation - bypasses pipeline latency for H=32
 // At H=32, video_data has first pixel byte, compute color combinationally
-wire [3:0] first_pix_idx_320 = video_data[7:4];  // 320 mode: high nibble is first pixel
+// 320 mode: high nibble is the first pixel. In fill mode a zero first pixel
+// repeats the line's seeded fill colour (last_pixel, set at H==BL-1).
+wire [3:0] first_pix_idx_320 = (scb[5] && video_data[7:4] == 4'd0) ? last_pixel : video_data[7:4];
 wire [3:0] first_pix_idx_640 = {2'b10, video_data[7:6]};  // 640 mode: bits 7:6, palette colors 8-11
 wire [3:0] first_pix_r = scb[7] ? r_shrg[first_pix_idx_640] : r_shrg[first_pix_idx_320];
 wire [3:0] first_pix_g = scb[7] ? g_shrg[first_pix_idx_640] : g_shrg[first_pix_idx_320];
@@ -237,6 +248,11 @@ begin
 		video_addr_shrg <= video_addr_shrg + 1'b1;
 		video_addr_shrg_1 <= video_addr_shrg_1 + 1'b1;
 	end else if (H==(BL-1)) begin
+	   // Fill mode starts each line with a colour chosen by SCB[4:0] (MAME's
+	   // fillmode_init, from John Brooks' hardware tests: index 2 when
+	   // SCB[4:0] is 0, else SCB[3:0]). Without this, a line whose first pixels are 0
+	   // inherited the previous line's last colour (#7 Delta Demo brown band).
+	   last_pixel <= (scb[4:0] == 5'd0) ? 4'd2 : scb[3:0];
 	   // Setup pixel data address: $2000 + (scanline * 160 bytes/line)
 	   video_addr_shrg_1 <= 23'h12000 + ({15'd0, V[7:0]} * 23'd160);
 	   video_addr_shrg <= 23'h12000 + ({15'd0, V[7:0]} * 23'd160);
@@ -315,6 +331,10 @@ begin
 				end
 			endcase
 		end
+		// The first 320-mode pixel bypasses this pipeline (first_pix at
+		// H==BL+1), so it has to update the fill colour here.
+		if (H == (BL+1) && !scb[7] && !(scb[5] && video_data[7:4] == 4'd0))
+			last_pixel <= video_data[7:4];
 
 	end else if (H == 10'd750) begin
 		// --- bus-visible late-HBL prefetch (real VGC bus schedule; the
@@ -2523,12 +2543,16 @@ reg [10:0] dhr_win;
 reg [15:0] dhr_hold;
 reg [1:0]  dhr_nib;
 always @(posedge clk_vid) if (ce_pix) begin
-    if (H < BLE || H >= BRE + 10'd8) begin
+    // Start one tick early so the window also holds head-start bit 0 (BLE-2).
+    if (H < BLE - 10'd1 || H >= BRE + 10'd8) begin
         dhr_win  <= 11'd0;
         dhr_nib  <= 2'd0;
     end else begin
         dhr_win <= {dhr_win[9:0], graphics_pixel};
-        if (H[1:0] == DHR_PHASE && H >= BLE + 10'd5) begin
+        // First group latch at BLE+4, so it is valid when the window opens
+        // at BLE+5. Latching at BLE+5 showed the previous line's last group
+        // in the first 4 pixels (#4 DHR left-edge garbage).
+        if (H[1:0] == DHR_PHASE && H >= BLE + 10'd4) begin
             dhr_hold <= dhr_lut[{dhr_win[9:0], graphics_pixel}];
             dhr_nib  <= 2'd0;
         end else
@@ -2540,13 +2564,13 @@ wire [3:0]  dhr_color = (dhr_nib == 2'd0) ? dhr_hold[15:12] :
                         (dhr_nib == 2'd2) ? dhr_hold[7:4]   : dhr_hold[3:0];
 wire [11:0] dhr_rgb   = dhr_pal(dhr_color);
 
-// Graphics active window. Dhires: with the head-start (init emits bits 0/1
-// at BLE-2/BLE-1, pre-shifted preload from bit 2), stream bit j displays at
-// H = BLE-1+j -- window [BLE-1, BRE-2] = the full 560px. The color decode
-// consumes the same corrected stream with its 6px LUT latency next to it.
-// Other GFX modes trail by 5px (apple2_shift_reg).
-wire [9:0] gfx_lb = dhires_mode ? (DHRG_MONO ? BLE-10'd1 : BLE + 10'd4) : (BLE + 10'd5);
-wire [9:0] gfx_rb = dhires_mode ? (DHRG_MONO ? BRE-10'd2 : BRE + 10'd3) : (BRE + 10'd4);
+// Where each graphics stream lands. Dhires: with the head-start (init emits
+// bits 0/1 at BLE-2/BLE-1, pre-shifted preload from bit 2), mono stream bit j
+// displays at H = BLE-1+j. The color decode consumes the same corrected stream
+// with its 6px LUT latency next to it, so color dhires and hires (dhr_lut /
+// apple2_shift_reg) put pixel j at BLE+5+j. Lores goes through lores_rgb_d and
+// lands with the text, at BLE+1+j. The output stage lines them all up at
+// BLE+5 (see iie_rgb).
 // ---------------------------------------------------------------------------
 
 // Apple II color generation logic
@@ -2627,7 +2651,12 @@ always @(*) begin
 end
 
 // Graphics RGB calculation - different for lores vs hires
-wire [11:0] graphics_rgb = lores_mode ? palette_rgb_r[graphics_color] : 
+// Lores colour is valid one tick before text bit 0 (graphics_color loads at
+// the byte reload, text_shift_reg a tick later), so delay it one pixel to
+// register lores with text. Without the delay it sat 1px left of the text.
+reg [11:0] lores_rgb_d;
+always @(posedge clk_vid) if (ce_pix) lores_rgb_d <= palette_rgb_r[graphics_color];
+wire [11:0] graphics_rgb = lores_mode ? lores_rgb_d : 
                                        {apple2_r[7:4], apple2_g[7:4], apple2_b[7:4]};
 
 // ce(ce_pix): gate the char-ROM read to the pixel-clock enable so it samples
@@ -2789,8 +2818,8 @@ reg buffer_needs_reload;         // Flag to reload buffer when chram_x increment
 // Color artifacting for hires mode (simplified version of apple2hack logic)
 
 // Current mode detection using existing line_type_w
-wire lores_mode = (line_type_w == LORES40_LINE) | (line_type_w == LORES80_LINE);
-wire hires_mode = (line_type_w == HIRES40_LINE) | (line_type_w == HIRES80_LINE);
+assign lores_mode = (line_type_w == LORES40_LINE) | (line_type_w == LORES80_LINE);
+assign hires_mode = (line_type_w == HIRES40_LINE) | (line_type_w == HIRES80_LINE);
 wire graphics_mode = lores_mode | hires_mode;
 
 // Current graphics pixel output (combinational for immediate display, no pipeline delay)
@@ -2835,6 +2864,30 @@ reg [16:0] aux;
 // byte is addressed early enough to settle before its reload. aux[16] still drives the
 // chram_x increment cadence unchanged.
 reg aux_bank_early;
+// ---- IIe output alignment (#4): see the "Mode-dependent output" comment below.
+// iie_slow is text / lores / IIe border on the text window [BLE+1, BRE]; it and
+// the mono dhires stream are delayed so they land with hires at BLE+5. The
+// taps step on ce_pix: after a step, slow_d[n] is the pixel n+1 steps back,
+// so slow_d[3] is 4 pixels and mono_d[5] 6 pixels behind the live pixel.
+wire        iie_v      = (V >= V_SCAN) && (V < BBE);
+wire        iie_txtwin = iie_v && (H >= BLE + 10'd1) && (H < BRE + 10'd1);
+wire        iie_gfxwin = iie_v && (H >= BLE + 10'd5) && (H <= BRE + 10'd4);
+wire        iie_fast   = GR && (dhires_mode ? !DHRG_MONO : !lores_mode); // hires, color dhires
+wire        iie_mono   = GR && dhires_mode && DHRG_MONO;
+wire [11:0] iie_slow   = !iie_txtwin ? BORGB :
+                         GR          ? graphics_rgb :
+                         textpixel   ? TRGB : BRGB;
+reg  [11:0] slow_d [0:3];
+reg  [11:0] mono_d [0:5];
+always @(posedge clk_vid) if (ce_pix) begin
+	slow_d[0] <= iie_slow;     slow_d[1] <= slow_d[0];
+	slow_d[2] <= slow_d[1];    slow_d[3] <= slow_d[2];
+	mono_d[0] <= graphics_rgb; mono_d[1] <= mono_d[0]; mono_d[2] <= mono_d[1];
+	mono_d[3] <= mono_d[2];    mono_d[4] <= mono_d[3]; mono_d[5] <= mono_d[4];
+end
+wire [11:0] iie_rgb = (iie_gfxwin && iie_fast) ? graphics_rgb :
+                      (iie_gfxwin && iie_mono) ? mono_d[5]    : slow_d[3];
+
 always @(posedge clk_vid) 
 begin
    if (ce_pix)
@@ -3072,23 +3125,24 @@ begin
 
 
 
-// Mode-dependent border generation (704-pixel visible area, H=0-703)
-// Apple II TEXT modes: |Left Border(72px)|Active Display(560px)|Right Border(72px)| = 704 total
-//   Text has minimal pipeline latency, uses original timing
-// Apple II GFX modes:  |Left Border(77px)|Active Display(560px)|Right Border(67px)| = 704 total
-//   Graphics has 5-pixel pipeline latency (apple2_shift_reg), shift border right
-// SHRG modes:          |Left Border(32px)|Active Display(640px)|Right Border(32px)| = 704 total
-// Border generation:
-// Apple II TEXT: active display H=72-631 (560 pixels), V=16-207 (192 lines)
-// Apple II GFX:  active display H=77-636 (560 pixels), V=16-207 (192 lines)
-// SHRG modes:    active display H=32-671 (640 pixels), V=16-215 (200 lines)
-if ((!SHRG && GR && ((H < gfx_lb || H > gfx_rb) || (V < V_SCAN || V >= BBE))) ||
-    (!SHRG && !GR && ((H < BLE || H >= BRE) || (V < V_SCAN || V >= BBE))) ||
-    (SHRG && ((H < (BL+1) || H >= BR || V < V_SCAN || V >= BB))))  // SHRG: 33px left border (mem latency), 639px active
+// Mode-dependent output. Each window is exactly 560 (IIe) or 640 (SHR) pixels.
+// Where each IIe pipeline produces pixel 0:
+//   text, lores:          H = BLE+1  (text_shift_reg / lores_rgb_d)
+//   hires, color dhires:  H = BLE+5  (apple2_shift_reg / dhr_lut look-ahead)
+//   mono dhires:          H = BLE-1  (head-start bits at BLE-2/BLE-1)
+// Hires can't come earlier without fetching earlier, and the IIe floating bus
+// reads video_data on this fetch schedule (tuned to FLOATBUS captures). So the
+// others wait for it instead (#4): text, lores and the IIe border go through a
+// 4-pixel delay and mono dhires a 6-pixel one, and every IIe mode shows pixel
+// j at H = BLE+5+j, window BLE+5 .. BRE+4. Display only: the fetch, the
+// floating bus and SHR are unchanged.
+//   SHR:                  H = BL+1  .. BR (pixel 639 is computed at H = BR-1
+//   and held at BR; the border used to start at BR and hid it)
+if (SHRG && ((H < (BL+1) || H > BR || V < V_SCAN || V >= BB)))  // SHRG: pixel j at H = BL+1+j, all 640
 begin
-R <= {BORGB[11:8],BORGB[11:8]};
-G <= {BORGB[7:4],BORGB[7:4]};
-B <= {BORGB[3:0],BORGB[3:0]};
+r0 <= {BORGB[11:8],BORGB[11:8]};
+g0 <= {BORGB[7:4],BORGB[7:4]};
+b0 <= {BORGB[3:0],BORGB[3:0]};
 end
 else
 begin
@@ -3099,34 +3153,49 @@ begin
         // Also at H=34, shrg_r_pix has stale data (computed H=32 from wrong video_data)
         // So bypass H=33-34 for 320 mode, H=33 for 640 mode
         if (H == (BL+1) || (H == (BL+2) && !scb[7])) begin
-            R <= {first_pix_r, first_pix_r};
-            G <= {first_pix_g, first_pix_g};
-            B <= {first_pix_b, first_pix_b};
+            r0 <= {first_pix_r, first_pix_r};
+            g0 <= {first_pix_g, first_pix_g};
+            b0 <= {first_pix_b, first_pix_b};
         end else begin
-            R <= {shrg_r_pix,shrg_r_pix};
-            G <= {shrg_g_pix,shrg_g_pix};
-            B <= {shrg_b_pix,shrg_b_pix};
+            r0 <= {shrg_r_pix,shrg_r_pix};
+            g0 <= {shrg_g_pix,shrg_g_pix};
+            b0 <= {shrg_b_pix,shrg_b_pix};
         end
-    end else if (GR) begin
-        // Graphics mode (lores/hires)
-        R <= {graphics_rgb[11:8],graphics_rgb[11:8]};
-        G <= {graphics_rgb[7:4],graphics_rgb[7:4]};
-        B <= {graphics_rgb[3:0],graphics_rgb[3:0]};
     end else begin
-        // Text mode
-        R <= textpixel ? {TRGB[11:8],TRGB[11:8]} : {BRGB[11:8],BRGB[11:8]};
-        G <= textpixel ? {TRGB[7:4],TRGB[7:4]} : {BRGB[7:4],BRGB[7:4]};
-        B <= textpixel ? {TRGB[3:0],TRGB[3:0]} : {BRGB[3:0],BRGB[3:0]};
+        // Apple II modes, aligned (see iie_rgb)
+        r0 <= {iie_rgb[11:8],iie_rgb[11:8]};
+        g0 <= {iie_rgb[7:4],iie_rgb[7:4]};
+        b0 <= {iie_rgb[3:0],iie_rgb[3:0]};
     end
 end
 end
+// Centring (display only). The VGC draws SHR at H 45..683 and the IIe modes at
+// H 89..648 inside the 744-pixel visible line (0..743), which leaves both a
+// few pixels left of centre. A short delay on the finished pixel moves each
+// picture to the middle: SHR by 7 (borders 52/53) and IIe by 3 (92/92). The
+// fetch schedule, floating bus and Mega II counters don't move. R/G/B come
+// straight from the ce_pix-gated chain, so they now change on the ce_pix edge
+// together with sync and blank (they used to change one clk_vid later). A
+// free-running output register here would cost no time on the FPGA but a
+// whole pixel in the default sim, where ce_pix is always 1.
+localparam [2:0] CENTRE_SHR = 3'd7;
+localparam [2:0] CENTRE_IIE = 3'd3;
+reg  [7:0] r0, g0, b0;
+reg [23:0] centre_d [0:6];
+always @(posedge clk_vid) if (ce_pix) begin
+	centre_d[0] <= {r0, g0, b0};
+	centre_d[1] <= centre_d[0]; centre_d[2] <= centre_d[1]; centre_d[3] <= centre_d[2];
+	centre_d[4] <= centre_d[3]; centre_d[5] <= centre_d[4]; centre_d[6] <= centre_d[5];
+end
+always @(*)
+	{R, G, B} = centre_d[(SHRG ? CENTRE_SHR : CENTRE_IIE) - 3'd1];
 
 
 //assign a = chrom_data_out[chpos_x[2:0]];
 // Window coordinates derived from H and V
 // Apple II modes: Active display H=72-632 (560 pixels for 40 chars × 14 pixels)
 // SHRG modes: Active display H=32-672 (640 pixels)
-wire [9:0] window_y_w = (V >= V_SCAN) ? {2'b0, V[7:0]} : 10'b0;  // Apple II display starts at V=16 (scanline 0)
+assign window_y_w = (V >= V_SCAN) ? {2'b0, V[7:0]} : 10'b0;  // Apple II display starts at V=16 (scanline 0)
 
 // Apple II coordinate mapping: Now properly centered, window_y_w is 0-191 (192 lines)
 // No clamping needed since we're properly centered within the 200-line area
@@ -3135,7 +3204,7 @@ wire [7:0] apple_ii_y_clamped = window_y_w[7:0];
 // GR signal calculation for mixed mode support  
 // Mixed mode should switch to text at y=160 in Apple II coordinates (192-line system)
 wire mixed_mode_active = (apple_ii_y_clamped >= 160) & MIXG;
-wire GR = ~(TEXTG | mixed_mode_active);
+assign GR = ~(TEXTG | mixed_mode_active);
 
 // Apple II address generation using lineaddr() function with clamped coordinates
 wire [15:0] lineaddr_result = lineaddr({2'b0, apple_ii_y_clamped});
@@ -3143,7 +3212,7 @@ wire [22:0] video_addr_ii_base = {7'b0, lineaddr_result} + {17'b0, (dhires_mode 
 
 // 80-column modes (text80 and double hi-res) need aux memory bank switching
 wire text80_mode = (!GR & EIGHTYCOL);
-wire dhires_mode = (GR & HIRES_MODE & EIGHTYCOL & !AN3);  // Double Hi-Res mode
+assign dhires_mode = (GR & HIRES_MODE & EIGHTYCOL & !AN3);  // Double Hi-Res mode
 wire use_aux_bank = (text80_mode | dhires_mode) & (dhires_mode ? aux_bank_early : aux[16]);
 // text80 floating-bus fetch: the real Mega II shows the pair's MAIN byte to
 // the CPU ("col80 is a nop" for the FLOATBUS capture), but our schedule has
@@ -3157,7 +3226,7 @@ wire use_aux_bank = (text80_mode | dhires_mode) & (dhires_mode ? aux_bank_early 
 // xpos 6 and chram_x already points at the current pair. Text80 only:
 // dhires consumes video_data continuously and must not be disturbed.
 wire fb_main_slot = text80_mode & aux[16] & (xpos == 4'd6);
-wire [22:0] video_addr_ii = fb_main_slot ? video_addr_ii_base :
+assign video_addr_ii = fb_main_slot ? video_addr_ii_base :
                             use_aux_bank ? video_addr_ii_base + 23'h10000 :
                                            video_addr_ii_base;
 

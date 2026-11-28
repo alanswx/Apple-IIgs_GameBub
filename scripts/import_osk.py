@@ -52,7 +52,10 @@ def patch_osd_keyboard(text):
         "\t.addr_a_i(lay_a), .wren_a_i(1'b0), .wdata_a_i(20'd0), .q_a_o(lay_qa),\n"
         "\t.addr_b_i(lay_b), .wren_b_i(1'b0), .wdata_b_i(20'd0), .q_b_o(lay_qb)\n"
         ");\n",
-        "// [gamebub] generated ROM (scripts/import_osk.py), same timing\n"
+        "// [gamebub] generated ROM (scripts/import_osk.py). Port A (the raster)\n"
+        "// reads with no clock: Marty's ce_pix leaves a clock for the read, but\n"
+        "// here every clock is a pixel, and a registered read put the layout one\n"
+        "// pixel (and the font two) behind kpx, smearing the strip icons.\n"
         "osk_layout_rom layout\n"
         "(\n"
         "\t.clk(clk),\n"
@@ -69,7 +72,7 @@ def patch_osd_keyboard(text):
         "\t.clk_i(clk), .addr_i({glyph1, kline1}), .wren_i(1'b0), .wdata_i(4'd0), .q_o(font_q)\n"
         ");\n",
         "// [gamebub] generated ROM (scripts/import_osk.py), 128 glyphs\n"
-        "osk_font_rom font\n"
+        "osk_font_rom #(.ASYNC(1)) font   // read in the same clock (see the layout ROM)\n"
         "(\n"
         "\t.clk(clk), .addr({glyph1, kline1}), .q(font_q)\n"
         ");\n",
@@ -314,17 +317,18 @@ def rom_sv(font, lay, commit):
            "`default_nettype none\n\n",
            "// {glyph[6:0] at [15:9], PS/2 set 2 code [8:0]}, address row * 80 + cell\n",
            "module osk_layout_rom (\n\tinput  wire        clk,\n",
-           "\tinput  wire [8:0]  addr_a,\n\toutput reg  [19:0] q_a,\n",
+           "\tinput  wire [8:0]  addr_a,\n\toutput wire [19:0] q_a,     // no clock (the raster)\n",
            "\tinput  wire [8:0]  addr_b,\n\toutput reg  [19:0] q_b\n);\n",
            "reg [19:0] d [0:511];\ninitial begin\n"]
     out += [f"\td[{i}] = 20'h{v:05X};\n" for i, v in enumerate(lay) if v]
-    out += ["end\nalways @(posedge clk) begin\n\tq_a <= d[addr_a];\n\tq_b <= d[addr_b];\nend\nendmodule\n\n",
+    out += ["end\nassign q_a = d[addr_a];\nalways @(posedge clk) q_b <= d[addr_b];\nendmodule\n\n",
             "// {glyph[6:0], line[3:0]} -> 4 pixels, [3] leftmost\n",
-            "module osk_font_rom (\n\tinput  wire        clk,\n\tinput  wire [10:0] addr,\n",
-            "\toutput reg  [3:0]  q\n);\nreg [3:0] d [0:2047];\ninitial begin\n",
+            "// ASYNC = 1: q follows addr in the same clock; 0: registered\n",
+            "module osk_font_rom #(parameter bit ASYNC = 0) (\n\tinput  wire        clk,\n\tinput  wire [10:0] addr,\n",
+            "\toutput wire [3:0]  q\n);\nreg [3:0] d [0:2047];\ninitial begin\n",
             "\tfor (int i = 0; i < 2048; i++) d[i] = 4'h0;\n"]
     out += [f"\td[{i}] = 4'h{v:X};\n" for i, v in enumerate(font) if v]
-    out += ["end\nalways @(posedge clk) q <= d[addr];\nendmodule\n\n`default_nettype wire\n"]
+    out += ["end\nreg [3:0] q_r;\nalways @(posedge clk) q_r <= d[addr];\nassign q = ASYNC ? d[addr] : q_r;\nendmodule\n\n`default_nettype wire\n"]
     return "".join(out)
 
 

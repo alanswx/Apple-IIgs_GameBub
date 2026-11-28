@@ -64,6 +64,7 @@ FILES = [
     "rtl/iwm_flux.v",
     "rtl/flux_drive.v",
     "rtl/smartport_dev.v",
+    "rtl/hdd.v",
     "rtl/woz_floppy_controller.sv",
     "rtl/scc_iigs_wrapper.v",
     "rtl/scc8530.v",
@@ -81,7 +82,6 @@ FILES = [
 #   dpram_bram.vhd           altsyncram; rtl/gamebub/bram_ce.sv replaces it
 #   dpram.sv                 Verilator stand-in for dpram_bram.vhd
 #   rom.v                    replaced by the generated rom_*.sv below
-#   hdd.v                    no hard disk: stub in rtl/gamebub/iigs_stubs.sv
 #   twgs_*.sv                no TransWarp GS: stub in rtl/gamebub/iigs_stubs.sv
 #   sdram.sv                 single-word controller, superseded by sdram_burst
 #   ddr_trace.v              MiSTer HPS DDR3 debug trace
@@ -93,6 +93,7 @@ ROMS = [
     ("rom_chr", 12, "vsim/gen_chr.py"),
     ("rom_adb3", 12, "rtl/roms/adb_rom3.hex"),
     ("rom_adb1", 12, "rtl/roms/adb_rom1.hex"),
+    ("rom_hdd", 8, "rtl/roms/hdd.hex"),
 ]
 
 
@@ -202,8 +203,36 @@ def patch_iigs(text, src):
     return patch_iigs_doc_gain(text)
 
 
+# Nets vgc.v uses before it declares them. Quartus and Verilator resolve the
+# later declaration; Vivado makes an implicit 1-bit net at the first use and
+# leaves it undriven ("Net GR ... does not have driver", Synth 8-3848), which
+# blanks every Apple II graphics mode on the device while text and SHR work.
+# Declare them right after the port list and turn the definitions into
+# assigns.
+VGC_EARLY_NETS = [
+    ("wire lores_mode = ", "", "lores_mode"),
+    ("wire hires_mode = ", "", "hires_mode"),
+    ("wire [9:0] window_y_w = ", "[9:0] ", "window_y_w"),
+    ("wire GR = ", "", "GR"),
+    ("wire dhires_mode = ", "", "dhires_mode"),
+    ("wire [22:0] video_addr_ii = ", "[22:0] ", "video_addr_ii"),
+]
+
+
 def patch_vgc(text, src):
     text = patch_include("dhr_lut.vh")(text, src)
+    decls = "".join(f"wire {width}{name};\n" for _, width, name in VGC_EARLY_NETS)
+    text = replace_once(
+        text,
+        "output [7:0] shr_bus_byte\n);\n",
+        "output [7:0] shr_bus_byte\n);\n\n"
+        "// [gamebub] nets used before their definitions below: Vivado would\n"
+        "// otherwise make undriven implicit nets of them (import_iigs.py)\n"
+        + decls,
+        "vgc.v early net declarations",
+    )
+    for old, _, name in VGC_EARLY_NETS:
+        text = replace_once(text, "\n" + old, f"\nassign {name} = ", f"vgc.v {name} definition")
     return replace_once(
         text,
         'rom #(.memfile("chr.mem"),.AW(12)) charrom(\n',
@@ -409,7 +438,49 @@ def patch_sdram_burst(text, src):
     ) + text[end:]
 
 
+def patch_hdd(text, src):
+    """Slot-7 ProDOS hard disk, served by rtl/gamebub/gb_hdd.sv.
+
+    - The boot ROM is the generated rom_hdd module (no $readmemh).
+    - The sector buffer: Verilator built upstream's dpram.sv (not imported)
+      and Quartus a `bram` with enables, which rtl/iigs/bram.sv lacks; use
+      bram_ce (rtl/gamebub/bram_ce.sv), enables tied high, in both.
+    - An unconditional $display on every block write is dropped.
+    """
+    text = replace_once(text, 'rom #(8,8,"rtl/roms/hdd.hex") hddrom (\n',
+                        "rom_hdd hddrom ( // [gamebub] hdd.hex, generated module\n",
+                        "hdd.v boot ROM")
+    text = replace_once(
+        text,
+        "`ifdef VERILATOR\n"
+        "dpram #(.widthad_a(9),.prefix(\"hdd\"),.p(\" a\")) sector_ram\n"
+        "`else\n"
+        "bram #(.widthad_a(9)) sector_ram\n"
+        "`endif\n",
+        "bram_ce #(.widthad_a(9)) sector_ram // [gamebub] see scripts/import_iigs.py\n",
+        "hdd.v sector_ram module")
+    text = replace_once(
+        text,
+        "`ifdef VERILATOR\n"
+        "        .byteena_a(1'b1),\n"
+        "        .byteena_b(1'b1),\n"
+        "        .ce_a(1'b1),\n"
+        "        .enable_b(1'b1)\n"
+        "`else\n"
+        "        .enable_a(1'b1),\n"
+        "        .enable_b(1'b1)\n"
+        "`endif\n",
+        "        .enable_a(1'b1),\n"
+        "        .enable_b(1'b1)\n",
+        "hdd.v sector_ram enables")
+    return replace_once(
+        text,
+        '                                            $display("HDD: WRITE command initiated for unit %02h. Asserting dma_req_wr.", reg_unit);\n',
+        "", "hdd.v write $display")
+
+
 PATCHES = {
+    "rtl/hdd.v": patch_hdd,
     "rtl/iigs.sv": patch_iigs,
     "rtl/vgc.v": patch_vgc,
     "rtl/adb.v": patch_adb,

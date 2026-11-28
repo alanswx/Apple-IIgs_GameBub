@@ -102,7 +102,10 @@ wire  [8:0] lay_a = {krow, 6'd0} + {2'd0, krow, 4'd0} + {2'd0, kcell};
 wire  [8:0] lay_b = {crow, 6'd0} + {2'd0, crow, 4'd0} + {2'd0, ccell};
 wire [19:0] lay_qa, lay_qb;
 
-// [gamebub] generated ROM (scripts/import_osk.py), same timing
+// [gamebub] generated ROM (scripts/import_osk.py). Port A (the raster)
+// reads with no clock: Marty's ce_pix leaves a clock for the read, but
+// here every clock is a pixel, and a registered read put the layout one
+// pixel (and the font two) behind kpx, smearing the strip icons.
 osk_layout_rom layout
 (
 	.clk(clk),
@@ -358,7 +361,7 @@ reg   [3:0] kline1;
 wire  [3:0] font_q;
 
 // [gamebub] generated ROM (scripts/import_osk.py), 128 glyphs
-osk_font_rom font
+osk_font_rom #(.ASYNC(1)) font   // read in the same clock (see the layout ROM)
 (
 	.clk(clk), .addr({glyph1, kline1}), .q(font_q)
 );

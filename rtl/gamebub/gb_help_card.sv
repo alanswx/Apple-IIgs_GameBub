@@ -14,7 +14,7 @@
 `default_nettype none
 
 module gb_help_card #(
-	parameter integer CROP_X = 44,
+	parameter integer CROP_X = 52,
 	parameter integer CROP_Y = 19,
 	parameter integer CARD_X = 216,       // left edge, within the kept 640 (even)
 	parameter integer CARD_Y = 12         // top line, within the kept 200

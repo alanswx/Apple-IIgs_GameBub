@@ -47,7 +47,7 @@ class AppleIIgs extends Module with Core {
     )
     val audio = new AudioV0()
     val host = new HostV0()
-    val input = new InputV0()
+    val input = new InputBasicV0()
     // Fast RAM, ROMs and the disk images (map: rtl/gamebub/gb_host.sv).
     val sdram = new SdramV0(chips = 1)
     // Debug beacon, 3.3 V.

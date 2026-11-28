@@ -6,7 +6,7 @@
 module osk_layout_rom (
 	input  wire        clk,
 	input  wire [8:0]  addr_a,
-	output reg  [19:0] q_a,
+	output wire [19:0] q_a,     // no clock (the raster)
 	input  wire [8:0]  addr_b,
 	output reg  [19:0] q_b
 );
@@ -418,17 +418,16 @@ initial begin
 	d[489] = 20'h09403;
 	d[490] = 20'h09603;
 end
-always @(posedge clk) begin
-	q_a <= d[addr_a];
-	q_b <= d[addr_b];
-end
+assign q_a = d[addr_a];
+always @(posedge clk) q_b <= d[addr_b];
 endmodule
 
 // {glyph[6:0], line[3:0]} -> 4 pixels, [3] leftmost
-module osk_font_rom (
+// ASYNC = 1: q follows addr in the same clock; 0: registered
+module osk_font_rom #(parameter bit ASYNC = 0) (
 	input  wire        clk,
 	input  wire [10:0] addr,
-	output reg  [3:0]  q
+	output wire [3:0]  q
 );
 reg [3:0] d [0:2047];
 initial begin
@@ -816,7 +815,9 @@ initial begin
 	d[1208] = 4'h2;
 	d[1209] = 4'hE;
 end
-always @(posedge clk) q <= d[addr];
+reg [3:0] q_r;
+always @(posedge clk) q_r <= d[addr];
+assign q = ASYNC ? d[addr] : q_r;
 endmodule
 
 // The controls card's fixed text: row, column -> glyph

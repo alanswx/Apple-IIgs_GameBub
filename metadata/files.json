@@ -2,10 +2,10 @@
 	"files": [
 		{
 			"id": 0,
-			"label": "Game Disk",
+			"label": "Disk 1",
 			"extensions": ["woz"],
 			"user_selected": true,
-			"optional": false,
+			"optional": true,
 			"read_only": true,
 			"address": "0x11000000",
 			"max_size": "0x400000"
@@ -13,12 +13,22 @@
 		{
 			"id": 1,
 			"label": "Disk 2",
-			"extensions": ["d2"],
-			"dependent_on_0": true,
+			"extensions": ["woz"],
+			"user_selected": true,
 			"optional": true,
 			"read_only": true,
 			"address": "0x11400000",
 			"max_size": "0x400000"
+		},
+		{
+			"id": 5,
+			"label": "Hard Disk",
+			"extensions": ["hdv", "po", "2mg"],
+			"user_selected": true,
+			"optional": true,
+			"read_only": false,
+			"on_demand": true,
+			"max_size": "0x2000040"
 		},
 		{
 			"id": 2,

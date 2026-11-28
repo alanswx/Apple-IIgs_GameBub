@@ -2,7 +2,7 @@
 
 A port of the [Apple IIgs MiSTer core](https://github.com/alanswx/Apple-IIgs_MiSTer)
 to the [Game Bub](https://gamebub.net/) handheld, using the Game Bub Core
-Framework (v1.1-beta, in `framework/` as a git submodule and never edited
+Framework (v1.1.0-beta5, in `framework/` as a git submodule and never edited
 here). It is aimed at playing 3.5" IIgs games from WOZ images with the
 gamepad.
 
@@ -15,23 +15,34 @@ an on-screen IIgs keyboard covers the keys the buttons don't. See
 ## Try it
 
 You need:
-* a **Game Bub rev 4** with firmware **v1.1-beta2 or later** (older firmware
-  does not list cores on the SD card);
+* a **Game Bub rev 4** with firmware **v1.1.0-beta5 or later** (older firmware
+  does not list SD-card cores, or refuses this one);
 * a **FAT32 microSD card**;
 * an **Apple IIgs ROM**: ROM 01 (128 KiB) and/or ROM 3 (256 KiB), the same
   files as MiSTer's `boot1.rom` and `boot.rom`. They are Apple's
   copyrighted code and are not included;
-* games as **3.5" WOZ images** (`.woz`, up to 4 MiB).
+* games as **3.5" WOZ images** (`.woz`, up to 4 MiB), and/or a ProDOS
+  **hard disk image** (`.hdv`, `.po` or `.2mg`, up to 32 MiB).
 
-1. Download the newest `AppleIIgs_GameBub_*.zip` from
-   [Releases](https://github.com/alanswx/Apple-IIgs_GameBub/releases) and
-   unzip it at the root of the card. It creates `/cores/alanswx.AppleIIgs/`.
+1. Download the newest `AppleIIgs_GameBub_v*.zip` from
+   [Releases](https://github.com/alanswx/Apple-IIgs_GameBub/releases) (it is
+   also listed on [cores.gamebub.net](https://cores.gamebub.net/)) and unzip
+   it into the card's `/cores/` folder. It creates `/cores/alanswx.AppleIIgs/`.
 2. Copy your ROMs into that folder as `rom01.rom` (ROM 01) and/or
    `rom3.rom` (ROM 3). One is enough; ROM 01 runs more games.
 3. Put WOZ files anywhere on the card, for example `roms/AppleIIgs/`. The
    file browser shows at most 100 entries per folder, so split big
    collections into subfolders (`A-C/`, `D-G/`, ...).
-4. Start "Apple IIgs" from the Game Bub menu and pick a disk.
+4. Start "Apple IIgs" from the Game Bub menu. It asks for three files in
+   turn, each of which can be "[No Selection]":
+   * **Disk 1**: the game's WOZ disk, inserted in the 3.5" drive;
+   * **Disk 2**: a second WOZ disk, swapped in with the Swap Disk setting;
+   * **Hard Disk**: a ProDOS hard disk image in slot 7, read and written
+     in place on the card.
+
+   The IIgs boots from the hard disk when there is one (its slot scan
+   starts at slot 7), otherwise from Disk 1. Choose "[No Selection]" for
+   the hard disk to boot a game disk.
 
 ## Controls
 
@@ -51,7 +62,8 @@ mode a game starts in; unknown disks start in mouse mode.
 
 Games in the list replace these with their own keys, for example Arkanoid's
 Start is Escape (pause). A **controls card** shows the current game's
-buttons for 10 seconds when it starts; any button closes it.
+buttons for 10 seconds when it starts; any button closes it (that press
+does not reach the game).
 
 **On-screen keyboard**: hold Select for half a second to open or close it
 (Start also closes it). The d-pad moves, A types the key, B is Delete, X is
@@ -60,14 +72,15 @@ and bottom of the screen. Control, Open Apple, Option and Shift stay down
 until the next key, so Control + Open Apple + Reset restarts the IIgs. The
 HELP key shows the controls card again.
 
-**Status icons** (top left): a green floppy while the disk drive runs, and
+**Status icons** (top left): a green floppy while the disk drive runs or
+the hard disk is read or written, and
 an orange mouse or red keyboard for 2 seconds after the mode changes.
 
 ## Settings
 
 | Setting | What it does |
 |---|---|
-| Swap Disk | Switch to the second disk (see [Limits](#limits)) |
+| Swap Disk | Switch the 3.5" drive between Disk 1 and Disk 2 |
 | Reset | Warm reset of the IIgs |
 | ROM (on restart) | Auto (game list, else ROM 01), ROM 3 or ROM 01 |
 | CPU Speed | Auto (game list) or 2.8 to 14.3 MHz. The CPU drops to 2.8 MHz while the drive runs, as a real ZipGS does, so this does not speed up loading |
@@ -101,14 +114,16 @@ Most have not been played on the Game Bub yet; corrections are welcome.
 
 * **3.5" disks only.** 5.25" WOZ images are not supported yet (the 5.25"
   controller is left out to save block RAM).
-* **No disk changes from the card while a game runs.** The firmware copies
-  every file into SDRAM when the core starts and has no way to load another
-  one later. The core can preload a second disk named like the first with a
-  `.d2` extension (`Game - Disk 1.d2` next to `Game - Disk 1.woz`) and
-  switch to it with Swap Disk, but multi-disk games are otherwise limited
-  until the firmware can load files on demand.
-* **Disks are read-only.** Writes go to the copy in SDRAM and are lost when
-  the core exits; games that need to save to their disk can't keep it.
+* **Two 3.5" disks per session.** The firmware has no file browser while a
+  core runs, so the disks are picked when the core starts: Disk 1 and
+  Disk 2, swapped with Swap Disk. Games on three or more disks need a
+  restart of the core to change disks.
+* **Floppy disks are read-only.** The firmware copies them into SDRAM when
+  the core starts; writes go to that copy and are lost when the core exits.
+  Games that save to their disk can't keep it. The hard disk is the
+  exception: it is read and written a block at a time on the card.
+* **Hard disk boots first.** With a hard disk picked, the IIgs boots from
+  it, as MiSTer does; there is no setting for the startup slot yet.
 * No keyboard or mouse: the buttons and the on-screen keyboard stand in for
   them.
 
@@ -120,7 +135,7 @@ source scripts/env.sh                       # Verilator 5.052, Vivado
 scripts/lint.sh                             # Verilator lint
 sim/run_tb.sh +disk=scratch/roms/game.woz +frames=600 +dump=50   # simulate
 ./mill root.buildCore --target gamebub_rev4 # bitstream (Vivado 2023.2+)
-scripts/package.sh                          # -> releases/AppleIIgs_GameBub_<date>.zip
+scripts/package.sh                          # -> releases/AppleIIgs_GameBub_v<version>.zip
 ```
 
 The simulation needs a ROM in `scratch/roms/boot.rom` (ROM 3; `+rom01=` for

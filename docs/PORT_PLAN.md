@@ -61,16 +61,21 @@ and `docs/BUILDING.md` before starting; most of their lessons apply here.
   frame in BRAM** (2 × W × H × bpp) and integer-scales it, centred, to the
   720×480 panel / 720×480p HDMI.
 * **Audio**: `AudioV0`, signed 16-bit L/R levels, framework samples at 48 kHz.
-* **Input**: 12 buttons via `InputV0`. No USB host, keyboard, mouse or touch.
-* **Files**: up to 8 entries in `files.json`. The MCU copies each whole file
+* **Input**: 12 buttons via `InputBasicV0` (framework v1.1.0-beta5; the firmware merges
+  external gamepads into it). No keyboard, mouse or touch.
+* **Files**: up to 16 entries in `files.json`. The MCU copies each whole file
   into core memory at start (FileWriteStart / data / FileWriteEnd) and copies
-  non-read-only files back at exit. **No on-demand sector reads.** The MCU
-  streams at a fixed rate and the framework silently drops words the core
-  can't accept in time: copy MacLC's posted-write queue in `gb_host.sv`.
-  `max_transfer_speed` must be ≥ 5000.
-* A `dependent_on_0` file takes File 0's path with its own extension, e.g.
-  File 0 `/games/Zany Golf.woz` → `/games/Zany Golf.d2`. Use this for second
-  disks (to verify: that a missing optional dependent file is skipped cleanly).
+  non-read-only files back at exit. The MCU streams at a fixed rate and the
+  framework silently drops words the core can't accept in time: copy MacLC's
+  posted-write queue in `gb_host.sv`. `max_transfer_speed` must be ≥ 5000.
+* Each `user_selected` file gets its own file browser at core start, in
+  `files.json` order, with "[No Selection]" for optional ones. There is no
+  browser while the core runs.
+* **On-demand files** (firmware v1.1, `on_demand: true`): not loaded at
+  start; the core asks for byte ranges over the core->host command channel
+  (FileGetSize / FileRead / FileWrite / FileFlush, firmware
+  `core/files_on_demand.rs`), which the firmware moves through any host
+  address the core decodes. Used for the hard disk (`gb_hdd.sv`).
 * **The framework must not be modified** (docs, overview page). Missing
   features are requested upstream.
 * Build: `./mill root.buildCore --target gamebub_rev4` (Chisel elaboration,
@@ -174,9 +179,10 @@ the upstream request in (1) is still worth filing for it.
 * Extra keys a game needs but has no button for go in `settings.json` actions
   (max 16 settings): "Press Y / N / 1 / 2 / Esc", "Swap disk", "Reset".
 
-Draft `files.json`: 0 = game disk 1 (`user_selected`, `read_only`, `.woz`),
-1 = disk 2 (`dependent_on_0`, ext `d2`, optional, read-only), 2 = ROM3 (fixed
-filename), 3 = ROM01 (fixed filename, optional), 4 = `gamedb.bin` (fixed).
+`files.json`: 0 = Disk 1 and 1 = Disk 2 (`user_selected`, optional,
+read-only, `.woz`), 5 = Hard Disk (`user_selected`, optional, writable,
+`on_demand`, `.hdv`/`.po`/`.2mg`), 2 = ROM3 and 3 = ROM01 (fixed filenames,
+optional), 4 = `gamedb.bin` (fixed).
 
 ## 7. Clocks (proposed)
 
@@ -250,10 +256,10 @@ Decisions that differ from the sections above:
   significant first (`write_u32` uses `to_le_bytes`, files go through the
   same SPI word path), which is the IIgs SDRAM layout; MacLC's ROM fixup is
   not needed.
-* **SCC kept** (the ROM probes it); HDD and TWGS are stubs; 5.25" drive not
+* **SCC kept** (the ROM probes it); TWGS is a stub; 5.25" drive not
   instantiated. **RAMSIZE is an elaboration parameter** of `iigs.sv`, so it
   cannot come from the game db: fixed at upstream's 8 MB.
-* **Disk 2** (`.d2`) is swapped into the single 3.5" drive by the "Swap Disk"
+* **Disk 2** is swapped into the single 3.5" drive by the "Swap Disk"
   action (eject + insert).
 * Video crop (`CROP_X`/`CROP_Y` in `gb_video_out.sv`) is a guess until the
   phase 3 simulation shows the active area.
@@ -281,9 +287,11 @@ checked against the model. What it took:
   pin, giving +0.29 / +0.16 ns. `iigs.xdc` documents the constraints. The
   margin is real but small: if hardware shows read errors, retune `TAPS`
   (about 76 ps each) first.
-* **Video window**: `vgc.sv` draws Super Hi-Res at H 44..683 and lines
-  19..218 of the 744 x 240 picture, so `CROP_X = 44`, `CROP_Y = 19`
-  (checked on GS/OS's Super Hi-Res "Welcome to the IIgs" box).
+* **Video window**: `vgc.sv` draws Super Hi-Res at x 52..691 and lines
+  19..218 of the 744 x 240 picture, so `CROP_X = 52`, `CROP_Y = 19`. The
+  Apple II modes sit at x 92..651, centred with 40 pixels each side. (It
+  was 44 before upstream 20261110 centred the VGC's picture; measured with
+  a boot block that marks both ends of every SHR line.)
 * **Floppy speed and the native CPU deadline.** Booting Arkanoid's WOZ, the
   first block device (one SDRAM word per round trip, ~10 ms per track
   load) let the ROM step ahead of the loads, and the boot ran off the disk
@@ -396,6 +404,62 @@ speaker at a constant +-2048. Import patches give `sound.v` a `doc_gain`
 input (DOC x(1 << doc_gain), saturating, also where the speaker is added)
 and `iigs.sv` a `DOC_GAIN` port; the "Music Volume" setting picks x4
 (upstream), x8, x16 (default) or x32.
+
+### Hard disk (2026-11-27)
+
+Framework v1.1.0-beta5 and firmware v1.1.0-beta.5 add on-demand file I/O,
+so upstream's slot-7 ProDOS hard disk (`hdd.v`, imported unchanged apart from
+its ROM and sector RAM) is back, served by `rtl/gamebub/gb_hdd.sv`:
+
+* Each block hdd.sv asks for is a FileRead or FileWrite of 512 bytes between
+  the file and a 512-byte window at host address `0x2000_0000`; the command
+  words are at `0xF000_1000` (gb_host forwards both through its ext port).
+  The CPU is held by hdd.sv's DMA meanwhile, as on MiSTer. Writes are copied
+  out of hdd.sv first and written behind; a FileFlush follows 0.5 s after
+  the last one.
+* At release the IIgs stays in reset until a FileGetSize and a 64-byte read
+  have found the image (raw, or 2IMG with ProDOS order: data offset, block
+  count and the locked flag from the header). The probe alone times out
+  (2 s), for firmware that does not answer.
+* `sim/tb_gamebub.sv` models the firmware side (`+hdd=<image>`,
+  `+hdd_lat=<us>`, `+hdd_save=<file>`) and checks every byte handed to
+  hdd.sv against the image.
+* The IIgs's slot scan starts at 7, so a hard disk boots before Disk 1.
+
+### Upstream 20261110 (2026-11-28)
+
+`rtl/iigs/` re-imported from the MiSTer core's `release-20261110` branch
+(d75c8ce; before, `bf80e6d` on `scc-printer-port`). Every patch in
+`import_iigs.py` still applied. It brings the VGC fixes (Double Hi-Res left
+edge, SHR fill-mode seed, lo-res/text clipping, every Apple II mode aligned
+with Hi-Res, SHR pixel 639, a centred picture), `$C010` any-key-down and the
+type-ahead fix, the IWMTest IWM/Sony fixes, WAI/NMI and other 65C816 fixes,
+the MMU matched to ROM 01/03 captures and the ES5503 OIR fix.
+
+* The new Uthernet II card needs MiSTer DDR3 and Main: `iigs_stubs.sv` has
+  an empty `uthernet2`, and `iigs_core` ties `uth_slot` to 0.
+* `video_geom.sv` (MiSTer's line-replay stage) is not imported; we crop the
+  VGC's own output. The VGC's centring moved SHR from x 44 to 52, so
+  `CROP_X` is now 52 ("Video window" above).
+* `Apple-IIgs.sv` changed only in video output, OSD settings and the
+  network card, so `iigs_core.sv` needed only the new ports.
+
+### Apple II graphics were blank on the device (2026-11-28)
+
+Total Replay showed its blue text loader, then black, yet kept running (its
+attract mode advanced and saved its preferences correctly). Every Apple II
+graphics mode (lo-res, hi-res, double hi-res) was blank on the device while
+text and SHR worked, and the simulation drew them fine. Cause: `vgc.v` uses
+`GR`, `lores_mode` and `dhires_mode` in continuous assignments before it
+declares them. Quartus and Verilator resolve the later declaration; Vivado
+makes an implicit net at the first use and reports it undriven
+(`[Synth 8-3848] Net GR in module/entity vgc does not have driver`). The
+October import had the same ordering, so these modes never worked here.
+`import_iigs.py` now declares those nets (and the other wires used early)
+after the port list and turns their definitions into `assign`s.
+
+After every Vivado build, check the synthesis log for that warning:
+`grep "does not have driver" build/*/*.runs/synth_1/*.vds`.
 
 ## 10. Open questions
 

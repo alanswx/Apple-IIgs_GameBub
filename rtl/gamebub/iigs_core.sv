@@ -2,13 +2,15 @@
 // iigs_core.sv: the Apple IIgs machine for Game Bub, in place of MiSTer's
 // Apple-IIgs.sv (the `emu` top level).
 //
-// Kept from Apple-IIgs.sv (bf80e6d), as close to verbatim as the platform
+// Kept from Apple-IIgs.sv (bf80e6d; its machine glue is unchanged through the
+// 20261110 release, d75c8ce), as close to verbatim as the platform
 // allows, because the CPU memory path is cycle-sensitive and hardware-proven:
 //   * the iigs instance and its reset/cold-reset rules;
 //   * the CPU <-> SDRAM path: ch0 posted writes, ch3 native reads, ch1
 //     burst + sdram_cache when accelerated, the switch guard and mem_stall;
-//   * the 3.5" WOZ drive (woz_floppy_controller) and its mount sequencing.
-// Left out: hps_io/OSD, the status-mirror write-back, HDD, PRAM backup, the
+//   * the 3.5" WOZ drive (woz_floppy_controller) and its mount sequencing;
+//   * the slot-7 hard disk (hdd), its block requests brought out for gb_hdd.
+// Left out: hps_io/OSD, the status-mirror write-back, PRAM backup, the
 // TWGS card (rtl/gamebub/iigs_stubs.sv), the 5.25" drive and the serial port
 // routing (the SCC stays in, unconnected).
 //
@@ -52,6 +54,19 @@ module iigs_core (
 	input  wire        img_mounted,
 	input  wire [63:0] img_size,
 	input  wire        img_readonly,
+
+	// ---- slot-7 hard disk (rtl/iigs/hdd.sv, served by gb_hdd) ----
+	output wire [15:0] hdd_sector,
+	output wire [1:0]  hdd_read,
+	output wire [1:0]  hdd_write,
+	input  wire [1:0]  hdd_mounted,
+	input  wire        hdd_readonly,
+	input  wire [63:0] hdd_size,
+	input  wire [8:0]  hdd_ram_addr,
+	input  wire [7:0]  hdd_ram_di,
+	output wire [7:0]  hdd_ram_do,
+	input  wire        hdd_ram_we,
+	input  wire [1:0]  hdd_ack,
 
 	// ---- platform SDRAM port (gb_eth_arb protocol, 16-bit word address) ----
 	input  wire        pm_req,
@@ -177,18 +192,18 @@ module iigs_core (
 		.VS(),
 		.AUDIO_L(audio_l),
 		.AUDIO_R(audio_r),
-		// no hard disk (hdd stub)
-		.HDD_SECTOR(),
-		.HDD_READ(),
-		.HDD_WRITE(),
-		.HDD_MOUNTED(2'b00),
-		.img_readonly(1'b0),
-		.img_size(64'd0),
-		.HDD_RAM_ADDR(9'd0),
-		.HDD_RAM_DI(8'd0),
-		.HDD_RAM_DO(),
-		.HDD_RAM_WE(1'b0),
-		.HDD_ACK(2'b00),
+		// slot-7 hard disk (gb_hdd answers what hps_io did)
+		.HDD_SECTOR(hdd_sector),
+		.HDD_READ(hdd_read),
+		.HDD_WRITE(hdd_write),
+		.HDD_MOUNTED(hdd_mounted),
+		.img_readonly(hdd_readonly),
+		.img_size(hdd_size),
+		.HDD_RAM_ADDR(hdd_ram_addr),
+		.HDD_RAM_DI(hdd_ram_di),
+		.HDD_RAM_DO(hdd_ram_do),
+		.HDD_RAM_WE(hdd_ram_we),
+		.HDD_ACK(hdd_ack),
 		// 3.5" drive 1
 		.WOZ_TRACK3(WOZ_TRACK3),
 		.WOZ_TRACK3_BIT_ADDR(WOZ_TRACK3_BIT_ADDR),
@@ -281,7 +296,18 @@ module iigs_core (
 		.keyboard_reset(keyboard_reset),
 		.keyboard_cold_reset(keyboard_cold_reset),
 		.capslock(),
-		.cache_disable(cache_disable)
+		.cache_disable(cache_disable),
+		.SHRG(),                         // only for MiSTer's video_geom
+		.uth_slot(3'd0),                 // no Uthernet II (iigs_stubs.sv)
+		.uth_ddr_busy(1'b0),
+		.uth_ddr_burstcnt(),
+		.uth_ddr_addr(),
+		.uth_ddr_dout(64'd0),
+		.uth_ddr_dout_ready(1'b0),
+		.uth_ddr_rd(),
+		.uth_ddr_din(),
+		.uth_ddr_be(),
+		.uth_ddr_we()
 	);
 	/* verilator lint_on PINMISSING */
 

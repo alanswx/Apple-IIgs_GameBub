@@ -34,8 +34,8 @@ module iigs_gamebub (
 	output logic        video_dataEnable,
 	output logic        video_vblank,
 	output logic        video_hblank,
-	output logic [15:0] audio_left,
-	output logic [15:0] audio_right,
+	output logic signed [15:0] audio_left,
+	output logic signed [15:0] audio_right,
 	input  wire         host_mem_enable,
 	input  wire         host_mem_write,
 	output logic        host_mem_done,
@@ -118,6 +118,9 @@ module iigs_gamebub (
 	wire [31:0] db_crc;
 	wire [62:0] db_keymap;
 
+	wire        ext_en, ext_we;
+	wire [31:0] ext_addr, ext_wdata, ext_rdata;
+
 	wire        host_sd_req, host_sd_we, host_sd_ack;
 	wire [23:0] host_sd_addr;
 	wire [15:0] host_sd_din;
@@ -161,12 +164,58 @@ module iigs_gamebub (
 		.controls_card  (controls_card),
 		.file_present   (file_present),
 		.file_size_flat (file_size_flat),
+		.ext_en         (ext_en),
+		.ext_we         (ext_we),
+		.ext_addr       (ext_addr),
+		.ext_wdata      (ext_wdata),
+		.ext_rdata      (ext_rdata),
 		.dbg_blockdev   (dbg_blockdev),
 		.dbg_state      (dbg_host_state),
 		.dbg_woz_magic  (dbg_woz_magic)
 	);
-	// No core->host commands exist in framework v1.1.
-	assign host_commandCore_request = 1'b0;
+
+	// ---------------------------------------------------------------------
+	// Hard disk: slot 7, the "Hard Disk" file read and written in place on
+	// the SD card, a block at a time (gb_hdd.sv). The IIgs is released only
+	// once gb_hdd knows whether there is one.
+	// ---------------------------------------------------------------------
+	wire [15:0] hdd_sector;
+	wire [1:0]  hdd_read, hdd_write, hdd_mounted, hdd_ack;
+	wire        hdd_readonly, hdd_ram_we, hdd_ready, hdd_active;
+	wire [63:0] hdd_size;
+	wire [8:0]  hdd_ram_addr;
+	wire [7:0]  hdd_ram_di, hdd_ram_do;
+	wire [31:0] dbg_hdd;
+
+	gb_hdd #(.CLK_HZ(CLK_SYS_HZ)) hdd_bridge (
+		.clk          (clk_sys),
+		.reset        (reset),
+		.hold         (core_reset),
+		.start        (mount_req),
+		.ready        (hdd_ready),
+		.active       (hdd_active),
+		.cmd_request  (host_commandCore_request),
+		.cmd_busy     (host_commandCore_busy),
+		.cmd_done     (host_commandCore_done),
+		.cmd_error    (host_commandCore_error),
+		.ext_en       (ext_en),
+		.ext_we       (ext_we),
+		.ext_addr     (ext_addr),
+		.ext_wdata    (ext_wdata),
+		.ext_rdata    (ext_rdata),
+		.hdd_sector   (hdd_sector),
+		.hdd_read     (hdd_read),
+		.hdd_write    (hdd_write),
+		.hdd_mounted  (hdd_mounted),
+		.hdd_readonly (hdd_readonly),
+		.hdd_size     (hdd_size),
+		.ram_addr     (hdd_ram_addr),
+		.ram_di       (hdd_ram_di),
+		.ram_do       (hdd_ram_do),
+		.ram_we       (hdd_ram_we),
+		.hdd_ack      (hdd_ack),
+		.dbg          (dbg_hdd)
+	);
 
 	// ---------------------------------------------------------------------
 	// The disk in the 3.5" drive: disk 1, or disk 2 after "Swap disk"
@@ -382,7 +431,7 @@ module iigs_gamebub (
 		.clk_vid             (clk_vid),
 		.clk_mem             (clk_mem),
 		.pll_locked          (pll_locked),
-		.host_reset          (core_reset || reset),
+		.host_reset          (core_reset || reset || !hdd_ready),
 		.warm_reset          (act_reset),
 		.rom_select          (rom_select),
 		.host_speed          (host_speed),
@@ -402,6 +451,17 @@ module iigs_gamebub (
 		.img_mounted         (img_mounted),
 		.img_size            (img_size),
 		.img_readonly        (img_readonly),
+		.hdd_sector          (hdd_sector),
+		.hdd_read            (hdd_read),
+		.hdd_write           (hdd_write),
+		.hdd_mounted         (hdd_mounted),
+		.hdd_readonly        (hdd_readonly),
+		.hdd_size            (hdd_size),
+		.hdd_ram_addr        (hdd_ram_addr),
+		.hdd_ram_di          (hdd_ram_di),
+		.hdd_ram_do          (hdd_ram_do),
+		.hdd_ram_we          (hdd_ram_we),
+		.hdd_ack             (hdd_ack),
 		.pm_req              (pm_req),
 		.pm_we               (pm_we),
 		.pm_addr             (pm_addr),
@@ -452,7 +512,7 @@ module iigs_gamebub (
 		.lights_en   (disk_light),
 		.card_at_start (controls_card),
 		.keymap      (keymap),
-		.disk_active (dbg_disk[3]),      // drive motor on
+		.disk_active (dbg_disk[3] || hdd_active),   // drive motor on, or a hard disk block
 		.ptr_mode    (ptr_mode),
 		.in_r        (vid_r),
 		.in_g        (vid_g),
@@ -493,6 +553,7 @@ module iigs_gamebub (
 	//   6  {frames[15:0], 9'd0, game found, lookup done, IDELAYCTRL ready,
 	//       disk {motor, busy, ready, mounted}}
 	//   7  "IIGS"
+	//   8  hard disk {has blocks, ready, 2IMG, 0, errors, writes[7:0], reads}
 	// ---------------------------------------------------------------------
 	reg [15:0] frames = 16'd0;
 	reg        vbl_d  = 1'b0;
@@ -501,10 +562,11 @@ module iigs_gamebub (
 		if (video_vblank && !vbl_d) frames <= frames + 16'd1;
 	end
 	wire dbg_txd;
-	gb_debug_uart #(.CLK_HZ(CLK_SYS_HZ), .NWORDS(8)) beacon (
+	gb_debug_uart #(.CLK_HZ(CLK_SYS_HZ), .NWORDS(9)) beacon (
 		.clk   (clk_sys),
 		.reset (reset),
 		.words ({
+			dbg_hdd,
 			32'h49494753,
 			{frames, 9'd0, db_found, db_done, idelay_ready, dbg_disk},
 			{disk_sel, rom_select, host_speed, focus, core_reset, dbg_core_reset, dbg_addr},

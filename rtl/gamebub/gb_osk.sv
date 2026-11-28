@@ -25,7 +25,7 @@
 
 module gb_osk #(
 	parameter integer CLK_HZ = 14_318_181,
-	parameter integer CROP_X = 44,
+	parameter integer CROP_X = 52,
 	parameter integer CROP_Y = 19
 )(
 	input  wire        clk,
@@ -92,18 +92,22 @@ module gb_osk #(
 		if (open && keys_in[B_START] && !start_q) toggle <= 1'b1;
 	end
 
-	// Select as the rest of the core sees it: the tap pulse only. After the
-	// keyboard closes, nothing passes until every button is up (the Start or
-	// Select that closed it must not reach the game).
-	reg         open_q = 1'b0, mute = 1'b0;
+	// Select as the rest of the core sees it: the tap pulse only. While the
+	// keyboard or the controls card is up the game sees no buttons, and after
+	// either closes nothing passes until every button is up: the press that
+	// closed it must not reach the game (B or Start dismissing the card would
+	// otherwise type Space or Return, e.g. leave Total Replay's title).
+	reg         card = 1'b0;                 // the controls card is up (below)
+	reg         open_q = 1'b0, card_q = 1'b0, mute = 1'b0;
 	always @(posedge clk) begin
 		open_q <= open;
-		if (reset)                mute <= 1'b0;
-		else if (open_q && !open) mute <= 1'b1;
+		card_q <= card;
+		if (reset)                 mute <= 1'b0;
+		else if ((open_q && !open) || (card_q && !card)) mute <= 1'b1;
 		else if (keys_in == 16'd0) mute <= 1'b0;
 	end
 	wire [15:0] keys_tap = {keys_in[15], tap, keys_in[13:0]};
-	assign keys_out = (open || open_q || mute) ? 16'd0 : keys_tap;
+	assign keys_out = (open || open_q || card || card_q || mute) ? 16'd0 : keys_tap;
 
 	// Marty pad: {Z, Y, X, C, zoom, select, run, B, A, up, down, left, right}
 	wire [12:0] pad = {1'b0, keys_in[B_Y], keys_in[B_X], 1'b0, 1'b0, tap, keys_in[B_START],
@@ -188,7 +192,7 @@ module gb_osk #(
 
 	// ---- the controls card: at start (setting) and on HELP ----
 	reg  [27:0] card_cnt = 28'd0;
-	reg         card = 1'b0, started = 1'b0;
+	reg         started = 1'b0;
 	reg  [15:0] keys_q = 16'd0;
 	wire        any_press = |(keys_in & ~keys_q);
 	always @(posedge clk) begin

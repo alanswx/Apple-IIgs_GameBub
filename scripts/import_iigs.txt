@@ -1,5 +1,5 @@
 rtl/iigs/ is imported by scripts/import_iigs.py - do not edit it by hand.
 Change the MiSTer source (or the patches in the script) and re-import.
 
-source: ../Apple-IIgs_MiSTer
-commit: bf80e6d99c7a9c831f0d7be7436a96486ee48d56
+source: ../Apple-IIgs_MiSTer (branch origin/release-20261110, the 20261110 release)
+commit: d75c8cea07ca1237bd2b6b1c9ce693ec46643d97

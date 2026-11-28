@@ -20,7 +20,9 @@
 //       0x1140_0000  disk 2     <= 4 MiB (WOZ, optional)
 //       0x1180_0000  game db    <= 64 KiB
 //     (0x1000_0000..0x107F_FFFF is the IIgs's 8 MB of fast RAM.)
+//   0x2000_0000..0x2000_01FF  hard disk block buffer (gb_hdd)
 //   0xF000_0000..0xF000_001C  host->core command opcode/params/results
+//   0xF000_1000..0xF000_101C  core->host command words (gb_hdd)
 //
 // FILE BYTE ORDER. The MCU packs four file bytes into each 32-bit word
 // least significant byte first (firmware: core/mod.rs streams the raw file
@@ -88,6 +90,13 @@ module gb_host (
 	// ---- file table ----
 	output reg   [4:0] file_present,
 	output wire [159:0] file_size_flat,  // {size[4], ..., size[0]}
+
+	// ---- ext port: the hard disk's host windows (gb_hdd) ----
+	output wire        ext_en,           // one cycle per access
+	output wire        ext_we,
+	output wire [31:0] ext_addr,
+	output wire [31:0] ext_wdata,
+	input  wire [31:0] ext_rdata,        // the cycle after ext_en
 
 	// ---- debug ----
 	input  wire [31:0] dbg_blockdev,
@@ -201,9 +210,17 @@ module gb_host (
 	wire        is_sdram = (mem_address[31:28] == 4'h1);
 	wire        is_cmd   = (mem_address[31:12] == 20'hF0000) && (mem_address[11:5] == 7'd0);
 	wire        is_local = (mem_address[31:12] == 20'h00000);
+	wire        is_ext   = ((mem_address[31:12] == 20'hF0001) && (mem_address[11:5] == 7'd0))
+	                    || (mem_address[31:9] == 23'h10_0000);
 	wire [11:0] loc      = mem_address[11:0];
 
 	reg         ms_done = 1'b0;      // answer the current transaction next cycle
+	reg         ms_ext_rd = 1'b0;    // ...with ext_rdata
+
+	assign ext_en    = !ms_done && mem_enable && !mem_done && is_ext && !reset;
+	assign ext_we    = mem_write;
+	assign ext_addr  = mem_address;
+	assign ext_wdata = mem_dataWrite;
 
 	// Write queue: {32-bit word address, data}, block RAM, registered read.
 	localparam integer WQ_AW = 9;    // 512 words
@@ -258,6 +275,7 @@ module gb_host (
 			mem_done     <= 1'b0;
 			mem_dataRead <= 32'd0;
 			ms_done      <= 1'b0;
+			ms_ext_rd    <= 1'b0;
 			wq_wp        <= '0;
 			wq_rp        <= '0;
 			e            <= E_IDLE;
@@ -287,10 +305,15 @@ module gb_host (
 			// the cycle in which it sees `done` (it pops the request on that
 			// edge), so that cycle still shows the FINISHED transaction.
 			if (ms_done) begin
-				mem_done <= 1'b1;
-				ms_done  <= 1'b0;
+				mem_done  <= 1'b1;
+				ms_done   <= 1'b0;
+				ms_ext_rd <= 1'b0;
+				if (ms_ext_rd) mem_dataRead <= ext_rdata;
 			end else if (mem_enable && !mem_done) begin
-				if (is_sdram) begin
+				if (is_ext) begin
+					ms_ext_rd <= !mem_write;
+					ms_done   <= 1'b1;
+				end else if (is_sdram) begin
 					if (mem_write) begin
 						// Posted: wq_push stores it this cycle. With wq full the
 						// request just waits here; the framework FIFO holds the rest.

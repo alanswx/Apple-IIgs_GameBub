@@ -140,6 +140,16 @@ reg [3:0] kbd_fifo_tail;                 // FIFO tail pointer
 reg [3:0] kbd_fifo_count;                // Number of keys in FIFO
 reg kbd_strobe;                          // Keyboard strobe bit
 
+// Any-key-down ($C010 bit 7, GLU register 5), following the ADB
+// microcontroller firmware (see threefivefixes doc/adb_firmware/README.md):
+// the firmware sets AKD when it delivers a key and clears it once no key is
+// waiting and the release condition holds. ROM 3 (M50741) clears when the
+// most recently pressed character key is released; ROM 01 (M50740) only
+// when no character key is held at all.
+reg [127:0] akd_held;                    // ADB keycodes of character keys held (ROM 01 rule)
+reg   [6:0] akd_last_key;                // last character key pressed (ROM 3 rule)
+reg         akd_last_released;           // ...and it has been released
+
 // ADB-side 1-deep staging buffer for Register 0 events. When a press
 // arrives and the host hasn't yet read the previous event
 // (device_data_pending[2] still 1), subsequent press/release events land
@@ -181,7 +191,9 @@ reg [7:0] repeat_delay_vbl;          // Initial delay before repeat starts
 reg [7:0] repeat_rate_vbl;           // Interval between repeats
 
 // IRQ generation
-wire data_irq = data_int & (pending_data > 0);
+// A response header is valid data even when it has no payload (KEGS
+// adb_response_packet), so the data IRQ and C027 data-valid include it.
+wire data_irq = data_int & (cmd_response_ready | (pending_data > 0));
 wire mouse_irq = mouse_int & valid_mouse_data;
 wire kbd_irq = kbd_int & kbd_strobe;
 assign irq = data_irq | mouse_irq | kbd_irq;
@@ -218,7 +230,7 @@ reg  desk_mgr_pending;
 // (so it can't storm on a stale key-press at game load like the reverted
 // device_data_pending level-signal did).
 assign kbd_srq_irq = kbd_srq_pending |
-                     (kbd_autopoll_off & data_int & (pending_data > 3'd0)) |
+                     (kbd_autopoll_off & data_irq) |
                      // Ctrl-OA-Esc Desk Manager interrupt (autopoll-on desktop):
                      // gated on data_int ($C027 DATA_INT enable) exactly like the
                      // gsplus adb_add_data_int() path. Self-clears on $C026 read.
@@ -649,7 +661,7 @@ always @(*) begin
         dout_comb_reg = {
           valid_mouse_data,                        // bit 7: mouse data valid ONLY (see $C027 reg path)
           mouse_int,                               // bit 6: mouse interrupt enable
-          (pending_data > 0) | kbd_srq_pending | desk_mgr_pending,  // bit 5: data valid (cmd response, SRQ byte, or Ctrl-OA-Esc desk-mgr)
+          cmd_response_ready | (pending_data > 0) | kbd_srq_pending | desk_mgr_pending,  // bit 5: data valid (cmd response, SRQ byte, or Ctrl-OA-Esc desk-mgr)
           data_int,                                // bit 4: data interrupt enable
           valid_kbd,                               // bit 3: keyboard data valid
           kbd_int,                                 // bit 2: keyboard interrupt enable
@@ -684,6 +696,11 @@ always @(*) begin
     8'h00: begin  // $C000 - Keyboard data
       if (rw) begin
         dout_comb_reg = K;
+      end
+    end
+    8'h10: begin  // $C010 - bit 7 any-key-down (GLU register 5), bits 6:0 key
+      if (rw) begin
+        dout_comb_reg = {akd, K[6:0]};
       end
     end
     default: begin
@@ -787,6 +804,9 @@ always @(posedge CLK_14M) begin
     apple_shift <= 1'b0;
     apple_ctrl <= 1'b0;
     akd <= 1'b0;
+    akd_held <= 128'd0;
+    akd_last_key <= 7'd0;
+    akd_last_released <= 1'b1;
     K <= 8'd0;
     kbd_strobe <= 1'b0;
     
@@ -870,6 +890,12 @@ always @(posedge CLK_14M) begin
       clk_60hz_counter <= clk_60hz_counter + 18'd1;
     end
     
+    // Any-key-down release. Runs every clock; a key press in the same cycle
+    // is handled below and wins (later non-blocking assignment).
+    if (akd && kbd_fifo_count <= 4'd1 &&
+        (rom_select ? (akd_held == 128'd0) : akd_last_released))
+      akd <= 1'b0;
+
     // PS/2 keyboard event processing
     // MiSTer toggles bit 10 on every key press/release - if toggle changed, it's a valid new event
     if (ps2_key[10] != ps2_key_toggle_prev) begin
@@ -977,6 +1003,14 @@ always @(posedge CLK_14M) begin
               caps_lock_state
             );
 
+            // Character key down: any-key-down on (modifiers map to $FF).
+            if (temp_iie_char != 8'hFF) begin
+              akd <= 1'b1;
+              akd_held[temp_apple_key[6:0]] <= 1'b1;
+              akd_last_key <= temp_apple_key[6:0];
+              akd_last_released <= 1'b0;
+            end
+
             // IIgs Ctrl-OpenApple-Esc -> Desk Manager (Control Panel CDA).
             // On Escape ($35) key-DOWN while Control+Command are held, the ADB
             // GLU flags it for the firmware via $C026 bit5 + an ADB data IRQ
@@ -1025,15 +1059,21 @@ always @(posedge CLK_14M) begin
             // have temp_iie_char == 0xFF and shouldn't waste FIFO slots.
             if (temp_iie_char != 8'hFF &&
                 kbd_fifo_count < MAX_KBD_BUF[3:0]) begin
-              kbd_fifo[kbd_fifo_head[2:0]] <= temp_apple_key;
+              // The FIFO holds the ASCII made with the modifiers as they
+              // were at the key press (not at the later $C010 pop).
+              kbd_fifo[kbd_fifo_head[2:0]] <= temp_iie_char;
               kbd_fifo_head <= (kbd_fifo_head + 4'd1) & 4'd7;  // MAX_KBD_BUF-1 mask
               kbd_fifo_count <= kbd_fifo_count + 4'd1;
 
 `ifdef DEBUG_ADB
               $display("ADB: Setting K register: PS2=%03h Apple=%02h ASCII=%02h", ps2_key[8:0], temp_apple_key, temp_iie_char);
 `endif
-              K <= {1'b1, temp_iie_char[6:0]};  // Set strobe bit + 7-bit ASCII
-              akd <= 1'b1;  // Any key down
+              // K shows the oldest unread key. Only an empty FIFO puts the
+              // new key straight into K; otherwise $C010 loads it in turn.
+              // (Loading it at once lost the unread key and repeated this
+              // one: "PR" typed fast read as "RR".)
+              if (kbd_fifo_count == 4'd0)
+                K <= {1'b1, temp_iie_char[6:0]};  // Set strobe bit + 7-bit ASCII
             end
           end else begin
             // Key released
@@ -1066,7 +1106,11 @@ always @(posedge CLK_14M) begin
             // Raise keyboard SRQ for raw-event consumers (autopoll off).
             if (kbd_autopoll_off) kbd_srq_pending <= 1'b1;
 
-            akd <= 1'b0;  // Clear any key down
+            // Release: the any-key-down clear itself happens above, once no
+            // key is waiting (firmware behaviour).
+            akd_held[temp_apple_key[6:0]] <= 1'b0;
+            if (temp_apple_key[6:0] == akd_last_key)
+              akd_last_released <= 1'b1;
           end
         end
       end
@@ -1441,13 +1485,9 @@ always @(posedge CLK_14M) begin
                   if (strobe & (addr == 8'h26)) c026_status_read_with_data <= 1'b1;
                 end else begin
                   dout <= 8'h80;  // Response received, no data
-                  // Clear on rising edge only
-                  if (strobe & ~strobe_prev) begin
-                    cmd_response_ready <= 1'b0;  // Clear after returning status
-`ifdef DEBUG_ADB
-                    $display("ADB C026: returning 0x80, no data");
-`endif
-                  end
+                  // Keep the header visible for the whole CPU read; it is
+                  // acknowledged on the strobe falling edge below.
+                  if (strobe & (addr == 8'h26)) c026_status_read_with_data <= 1'b1;
                 end
               end else begin
                 // No command response - return SRQ status (bit 3) when a
@@ -1685,9 +1725,17 @@ always @(posedge CLK_14M) begin
                     device_data_pending[3] <= 8'h00;
                     valid_mouse_data <= 1'b0;
                     state <= IDLE;
+                  end else if (din[3:0] == 4'd2) begin
+                    // An empty keyboard TALK still completes at the IIgs host
+                    // interface with header $80 and no payload (KEGS adb.c).
+                    // Raw ADB clients such as Doom GS wait for that completion
+                    // before issuing another TALK (multitini-one, Henri Asseily).
+                    pending_data <= 3'd0;
+                    cmd_response_ready <= 1'b1;
+                    state <= IDLE;
                   end else begin
-                    // No queued data / device not present: send NO response so the
-                    // firmware moves on to poll other devices (per gsplus).
+                    // Other empty devices and absent addresses: send NO response
+                    // so the firmware moves on to poll other devices (per gsplus).
                     state <= IDLE;
                   end
                 end
@@ -2072,7 +2120,7 @@ always @(posedge CLK_14M) begin
           dout <= {
             valid_mouse_data,      // bit 7: mouse data valid ONLY
             mouse_int,             // bit 6: mouse interrupt enable
-            (pending_data > 0) | kbd_srq_pending | desk_mgr_pending,  // bit 5: valid data (cmd response, SRQ byte, or Ctrl-OA-Esc desk-mgr)
+            cmd_response_ready | (pending_data > 0) | kbd_srq_pending | desk_mgr_pending,  // bit 5: valid data (cmd response, SRQ byte, or Ctrl-OA-Esc desk-mgr)
             data_int,              // bit 4: data interrupt enable
             valid_kbd,             // bit 3: keyboard data valid
             kbd_int,               // bit 2: keyboard interrupt enable
@@ -2116,7 +2164,7 @@ always @(posedge CLK_14M) begin
       
       8'h10: begin  // $C010 - Keyboard strobe clear (ANY access clears strobe)
         if (rw) begin
-          dout <= K;  // Return K value on read
+          dout <= {akd, K[6:0]};  // Any-key-down + key (Hardware Reference, ADB firmware)
         end
         // Clear strobe on ANY access (read or write) - matches GSplus behavior
         if (cen & strobe & !c010_processed_this_strobe) begin
@@ -2136,12 +2184,9 @@ always @(posedge CLK_14M) begin
 
             // Load next character if available (kbd_fifo_count > 1 means there's another after this one)
             if (kbd_fifo_count > 1) begin
-              // Convert next FIFO entry to Apple IIe ASCII
+              // Next FIFO entry (already Apple IIe ASCII)
               reg [7:0] next_char;
-              next_char = adb_to_apple_iie_ascii(
-                kbd_fifo[(kbd_fifo_tail + 1) % MAX_KBD_BUF][6:0],
-                shift_down, ctrl_down, caps_lock_state
-              );
+              next_char = kbd_fifo[(kbd_fifo_tail + 1) % MAX_KBD_BUF];
 
               // Load next character - duplicates are allowed (e.g., "tt")
               K <= {1'b1, next_char[6:0]};
@@ -2242,18 +2287,13 @@ always @(posedge CLK_14M) begin
     // is robust to phi2/strobe-edge alignment (the rising-edge+cen approach
     // could miss, stranding the response). Mirrors the C024 falling-edge handler.
     if (~strobe & strobe_prev & c026_status_read_with_data) begin
-      state <= DATA;
+      // Enter DATA only when payload bytes follow the header.
+      state <= (pending_data > 3'd0) ? DATA : IDLE;
       cmd_response_ready <= 1'b0;
       c026_status_read_with_data <= 1'b0;
 `ifdef DEBUG_ADB
       $display("ADB C026 HEADER->DATA (falling): pending=%d data=%08h", pending_data, data);
 `endif
-    end
-
-    // Clear cmd_response_ready when no pending data (after status byte was read)
-    // This handles the case where there's no data to return after the status byte
-    if (~strobe & strobe_prev & cmd_response_ready & (pending_data == 3'd0) & (state == IDLE)) begin
-      cmd_response_ready <= 1'b0;
     end
 
     // Ctrl-OA-Esc desk-mgr byte (0x20): clear desk_mgr_pending on the strobe

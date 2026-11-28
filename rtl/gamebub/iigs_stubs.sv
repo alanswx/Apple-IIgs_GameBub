@@ -1,49 +1,14 @@
 // ============================================================================
-// iigs_stubs.sv: empty stand-ins for cards rtl/iigs/iigs.sv always instantiates
-// but the Game Bub port leaves out (docs/PORT_PLAN.md, section 4).
+// iigs_stubs.sv: empty stand-ins for the cards rtl/iigs/iigs.sv always
+// instantiates but the Game Bub port leaves out (docs/PORT_PLAN.md, section 4).
 //
-//   hdd        slot-7 ProDOS hard disk. With no card, slot 7 reads $00, so the
-//              ROM's slot scan finds no signature there and moves on.
 //   twgs_card  TransWarp GS, absent (iigs.sv's twgs_present = 0). sel is 0,
 //              as twgs_card drives it with enable = 0; iigs.sv reads the
 //              speed/config outputs only when twgs_present is 1, and the NVRAM
 //              and gfx/snd outputs only feed MiSTer's OSD and SD backup.
+//   uthernet2  Uthernet II, absent (iigs_core ties uth_slot to 0, so sel is
+//              never 1). Its W5100 memory is MiSTer DDR3 that Main shares.
 // ============================================================================
-module hdd (
-	input  wire        CLK_14M,
-	input  wire        phi0,
-	input  wire        IO_SELECT,
-	input  wire        DEVICE_SELECT,
-	input  wire        RESET,
-	input  wire [15:0] A,
-	input  wire        RD,
-	input  wire [7:0]  D_IN,
-	output wire [7:0]  D_OUT,
-	output wire        DMA,
-	output wire [15:0] DMA_ADDR,
-	output wire        DMA_WE,
-	output wire [15:0] sector,
-	output wire [1:0]  sd_rd,
-	output wire [1:0]  sd_wr,
-	input  wire [1:0]  img_mounted,
-	input  wire        img_readonly,
-	input  wire [63:0] img_size,
-	input  wire [8:0]  hps_ram_addr,
-	input  wire [7:0]  ram_di,
-	output wire [7:0]  ram_do,
-	input  wire        ram_we,
-	input  wire [1:0]  sd_ack
-);
-	assign D_OUT    = 8'h00;
-	assign DMA      = 1'b0;
-	assign DMA_ADDR = 16'h0000;
-	assign DMA_WE   = 1'b0;
-	assign sector   = 16'h0000;
-	assign sd_rd    = 2'b00;
-	assign sd_wr    = 2'b00;
-	assign ram_do   = 8'h00;
-endmodule
-
 module twgs_card (
 	input  wire        clk,
 	input  wire        reset,
@@ -86,4 +51,37 @@ module twgs_card (
 	assign cache_enable   = 1'b0;
 	assign irq_logic_en   = 1'b0;
 	assign bk_q           = 8'hFF;
+endmodule
+
+module uthernet2 #(
+	parameter [28:0] DDR_BASE = 29'h03FE0000
+) (
+	input  wire        clk,
+	input  wire        reset,
+	input  wire        enable,
+	input  wire        sel,
+	input  wire [1:0]  reg_a,
+	input  wire        we,
+	input  wire [7:0]  din,
+	output wire [7:0]  dout,
+	input  wire        cycle_end,
+	output wire        stall,
+	input  wire        DDRAM_BUSY,
+	output wire [7:0]  DDRAM_BURSTCNT,
+	output wire [28:0] DDRAM_ADDR,
+	input  wire [63:0] DDRAM_DOUT,
+	input  wire        DDRAM_DOUT_READY,
+	output wire        DDRAM_RD,
+	output wire [63:0] DDRAM_DIN,
+	output wire [7:0]  DDRAM_BE,
+	output wire        DDRAM_WE
+);
+	assign dout           = 8'h00;
+	assign stall          = 1'b0;
+	assign DDRAM_BURSTCNT = 8'd0;
+	assign DDRAM_ADDR     = 29'd0;
+	assign DDRAM_RD       = 1'b0;
+	assign DDRAM_DIN      = 64'd0;
+	assign DDRAM_BE       = 8'd0;
+	assign DDRAM_WE       = 1'b0;
 endmodule

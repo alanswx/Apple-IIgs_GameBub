@@ -21,6 +21,11 @@
 //   +no_rom3        do not load ROM 3 (ROM 01 only)
 //   +disk=<file>    disk 1 (WOZ)          +disk2=<file>  disk 2 (WOZ)
 //   +gamedb=<file>  game database (tools/mkgamedb.py; file 4)
+//   +hdd=<file>     hard disk image (.hdv/.po/.2mg; file 5, on demand): the
+//                   firmware's FileGetSize/Read/Write/Flush are modelled
+//   +hdd_lat=<us>   firmware latency per on-demand command (default 300)
+//   +hdd_save=<f>   write the hard disk image, with the core's writes, at the end
+//   +trace_hdd      print each on-demand command
 //   +speed=<n>      CPU speed setting 0..4, 15 = auto (the default)
 //   +kbd_mode       start the pad in keyboard mode (default: auto)
 //   +mouse=<hex>    d-pad pointer steps setting {fast, slow}, 0 = auto
@@ -65,6 +70,8 @@ module tb_gamebub #(
 	wire        h_done;
 	reg         c_req = 1'b0;
 	wire        c_busy, c_done, c_error;
+	wire        c2_req;                  // core -> host channel
+	reg         c2_busy = 1'b0, c2_done = 1'b0, c2_error = 1'b0;
 
 	wire [2:0]  v_r, v_g, v_b;
 	wire        v_de, v_vblank, v_hblank;
@@ -107,10 +114,10 @@ module tb_gamebub #(
 		.host_commandHost_busy    (c_busy),
 		.host_commandHost_done    (c_done),
 		.host_commandHost_error   (c_error),
-		.host_commandCore_request (),
-		.host_commandCore_busy    (1'b0),
-		.host_commandCore_done    (1'b0),
-		.host_commandCore_error   (1'b0),
+		.host_commandCore_request (c2_req),
+		.host_commandCore_busy    (c2_busy),
+		.host_commandCore_done    (c2_done),
+		.host_commandCore_error   (c2_error),
 		.input_buttons_up         (btn[0]),
 		.input_buttons_down       (btn[1]),
 		.input_buttons_left       (btn[2]),
@@ -375,8 +382,13 @@ module tb_gamebub #(
 	// the host signals on clk_sys's FALLING edge: Verilator 5.052 committed
 	// back-to-back non-blocking writes from a task out of order, and blocking
 	// writes on the rising edge raced the core's clocked logic.
+	// Two processes use the bus (the load sequence and the on-demand file
+	// service): bus_lock is taken with no time passing between test and set.
+	bit bus_lock = 1'b0;
 	task automatic mem_xfer(input bit wr, input [31:0] a, input [31:0] d, output [31:0] q);
 		@(negedge clk_sys);
+		while (bus_lock) @(negedge clk_sys);
+		bus_lock = 1'b1;
 		h_en = 1'b1; h_wr = wr; h_addr = a; h_wdata = d;
 		forever begin
 			@(negedge clk_sys);
@@ -384,6 +396,7 @@ module tb_gamebub #(
 		end
 		q    = h_rdata;
 		h_en = 1'b0;
+		bus_lock = 1'b0;
 		if ($test$plusargs("trace_host")) begin $display("TB HOST: %s %08h -> %08h @%0t", wr ? "wr" : "rd", a, wr ? d : q, $time); $fflush; end
 		xfers = xfers + 1;
 	endtask
@@ -592,9 +605,9 @@ module tb_gamebub #(
 				if (frame_rows_bad < 5) $display("TB WARNING: frame %0d had %0d rows", frame, fy);
 			end
 			if (frame % 10 == 0) begin
-				$display("TB: frame %0d host=%08h cpu=%06h cpu_reset=%0d disk=%04b bd=%08h (%0d bytes checked, %0d bad) native max %0d late %0d cpu %0d/%0d bad sdram rd=%0d wr=%0d checks=%0d bad=%0d audio=%0d",
+				$display("TB: frame %0d host=%08h cpu=%06h cpu_reset=%0d disk=%04b bd=%08h (%0d bytes checked, %0d bad) native max %0d late %0d cpu %0d/%0d bad sdram rd=%0d wr=%0d checks=%0d bad=%0d audio=%0d hdd=%08h",
 				         frame, dut.dbg_host_state, dut.dbg_addr, dut.dbg_core_reset, dut.dbg_disk,
-				         dut.dbg_blockdev, bd_bytes, bd_bad, nat_lat_max, nat_late, cpu_bad, cpu_reads, sdram_reads, sdram_writes, rd_checks, rd_bad, audio_peak);
+				         dut.dbg_blockdev, bd_bytes, bd_bad, nat_lat_max, nat_late, cpu_bad, cpu_reads, sdram_reads, sdram_writes, rd_checks, rd_bad, audio_peak, dut.dbg_hdd);
 				audio_peak = 0;
 				$fflush;
 			end
@@ -753,6 +766,99 @@ module tb_gamebub #(
 	end
 
 	// -------------------------------------------------------------------
+	// On-demand files (firmware core/command.rs handle_core_request and
+	// core/files_on_demand.rs): the hard disk, file 5. The firmware reads
+	// the command and 5 parameters at 0xF000_1000, marks the command busy,
+	// runs it, writes 3 result words back there, then marks it done (or
+	// done + error); the framework clears busy/done once the request drops.
+	// -------------------------------------------------------------------
+	reg  [7:0]  hddimg [0:(1<<25)+1023];
+	integer     hdd_len = -1, hdd_lat_us = 300;
+	integer     hdd_cmds = 0, hdd_rd_blocks = 0, hdd_wr_blocks = 0, hdd_flushes = 0;
+	string      hdd_path = "", hdd_save = "";
+
+	initial begin : on_demand
+		reg [31:0] w [0:5];
+		reg [31:0] res [0:2];
+		reg [31:0] q;
+		bit        ok;
+		integer    n, off, len;
+		forever begin
+			@(negedge clk_sys);
+			if (!c2_req) begin
+				c2_busy = 1'b0; c2_done = 1'b0; c2_error = 1'b0;
+			end else if (!c2_busy && !c2_done) begin
+				for (n = 0; n < 6; n++) mem_read(32'hF000_1000 + 4 * n, w[n]);
+				c2_busy = 1'b1;
+				#(64'(hdd_lat_us) * 64'd1_000_000);
+				res[0] = 32'd0; res[1] = 32'd0; res[2] = 32'd0;
+				ok = 1'b1;
+				hdd_cmds++;
+				if (w[1] != 32'd5 || hdd_len < 0) begin
+					res[0] = 32'd1;                    // FILE_STATUS_ERR_INVALID_FILE
+					ok = 1'b0;
+				end else case (w[0])
+					32'h0400: res[1] = hdd_len;      // FileGetSize
+					32'h0402: begin                  // FileRead(file, addr, off, -, len)
+						off = w[3]; len = w[5];
+						if (off + len > hdd_len) len = (off < hdd_len) ? hdd_len - off : 0;
+						for (n = 0; n < len; n += 4)
+							mem_write(w[2] + n, {hddimg[off+n+3], hddimg[off+n+2], hddimg[off+n+1], hddimg[off+n]});
+						res[1] = len;
+						if (w[5] == 32'd512) hdd_rd_blocks++;
+					end
+					32'h0403: begin                  // FileWrite(file, addr, off, -, len)
+						off = w[3]; len = w[5];
+						for (n = 0; n < len; n += 4) begin
+							mem_read(w[2] + n, q);
+							{hddimg[off+n+3], hddimg[off+n+2], hddimg[off+n+1], hddimg[off+n]} = q;
+						end
+						if (off + len > hdd_len) hdd_len = off + len;
+						res[1] = len;
+						hdd_wr_blocks++;
+					end
+					32'h0404: hdd_flushes++;         // FileFlush
+					default: begin res[0] = 32'd1; ok = 1'b0; end
+				endcase
+				if ($test$plusargs("trace_hdd"))
+					$display("TB HDD: frame %0d cmd %04h file %0d addr %08h off %0d len %0d -> status %0d r1 %0d",
+					         frame, w[0], w[1], w[2], w[3], w[5], res[0], res[1]);
+				for (n = 0; n < 3; n++) mem_write(32'hF000_1000 + 4 * n, res[n]);
+				c2_busy = 1'b0; c2_done = 1'b1; c2_error = !ok;
+			end
+		end
+	end
+
+	// Every byte gb_hdd hands hdd.sv must be the image's (as it is now:
+	// written blocks included).
+	integer hdd_bytes = 0, hdd_bad = 0;
+	always @(posedge clk_sys) begin
+		if (dut.hdd_ram_we && !dut.hdd_bridge.unit && hdd_len >= 0) begin : hdd_chk
+			integer o;
+			o = dut.hdd_bridge.data_off + dut.hdd_bridge.lba * 512 + dut.hdd_ram_addr;
+			hdd_bytes = hdd_bytes + 1;
+			if (dut.hdd_ram_di !== hddimg[o]) begin
+				hdd_bad = hdd_bad + 1;
+				if (hdd_bad <= 10)
+					$display("TB ERROR: hdd block %0d byte %0d = %02h, image has %02h @%0t",
+					         dut.hdd_bridge.lba, dut.hdd_ram_addr, dut.hdd_ram_di, hddimg[o], $time);
+			end
+		end
+	end
+
+	final if (hdd_len >= 0) begin
+		$display("TB HDD: %0d commands, %0d blocks read, %0d written, %0d flushes; %0d bytes checked, %0d bad; bridge dbg=%08h",
+		         hdd_cmds, hdd_rd_blocks, hdd_wr_blocks, hdd_flushes, hdd_bytes, hdd_bad, dut.dbg_hdd);
+		if (hdd_save != "") begin : save_hdd
+			integer fd;
+			fd = $fopen(hdd_save, "wb");
+			for (int k = 0; k < hdd_len; k++) $fwrite(fd, "%c", hddimg[k]);
+			$fclose(fd);
+			$display("TB HDD: image written to %s", hdd_save);
+		end
+	end
+
+	// -------------------------------------------------------------------
 	// The MCU's core-load sequence
 	// -------------------------------------------------------------------
 	string rom3_path, rom01_path, disk_path, disk2_path, gamedb_path;
@@ -771,6 +877,16 @@ module tb_gamebub #(
 		if (!$value$plusargs("out=%s", out_dir)) out_dir = "sim_out";
 		if ($test$plusargs("paced")) paced = 1'b1;
 		if ($test$plusargs("raw")) raw_dump = 1'b1;
+		void'($value$plusargs("hdd_lat=%d", hdd_lat_us));
+		void'($value$plusargs("hdd_save=%s", hdd_save));
+		if ($value$plusargs("hdd=%s", hdd_path)) begin : load_hdd
+			integer fd;
+			fd = $fopen(hdd_path, "rb");
+			if (fd == 0) begin $display("TB: cannot open %s", hdd_path); $finish; end
+			hdd_len = $fread(hddimg, fd, 0, (1 << 25) + 1024);
+			$fclose(fd);
+			$display("TB: hard disk: %0d bytes (%s), on demand, %0d us per command", hdd_len, hdd_path, hdd_lat_us);
+		end
 
 		wait (!fw_reset);
 		repeat (10) @(posedge clk_sys);
