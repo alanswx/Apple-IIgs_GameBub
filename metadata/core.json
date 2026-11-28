@@ -1,9 +1,13 @@
 {
+	"min_firmware": "1.1.0-beta.5",
 	"metadata": {
 		"id": "alanswx.AppleIIgs",
 		"name": "Apple IIgs",
 		"author": "Alan Steremberg",
-		"version": "0.0.1",
+		"version": "0.2.0",
+		"release_date": "2026-11-28",
+		"description": "Apple IIgs (ROM 01 / ROM 3), port of the MiSTer core: 3.5\" WOZ disks, a ProDOS hard disk, gamepad mouse and keys, on-screen keyboard.",
+		"url": "https://github.com/alanswx/Apple-IIgs_GameBub",
 		"license": "GPL-3.0"
 	},
 	"bitstreams": [
